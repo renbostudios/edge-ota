@@ -217,6 +217,18 @@ try {
 try {
   await runCommand("ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0");
 } catch (e) {}
+try {
+  await runCommand("ALTER TABLE users ADD COLUMN mfa_enabled INTEGER DEFAULT 0");
+} catch (e) {}
+try {
+  await runCommand("ALTER TABLE users ADD COLUMN mfa_secret TEXT");
+} catch (e) {}
+try {
+  await runCommand("ALTER TABLE users ADD COLUMN mfa_recovery_codes TEXT");
+} catch (e) {}
+try {
+  await runCommand("ALTER TABLE users ADD COLUMN mfa_last_used_step INTEGER");
+} catch (e) {}
 
 await execBatch(`
   CREATE TABLE IF NOT EXISTS otps (
@@ -774,6 +786,73 @@ function hashSessionToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+const TOTP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function encodeBase32(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += TOTP_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += TOTP_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function decodeBase32(input: string): Buffer {
+  const clean = input.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of clean) {
+    const idx = TOTP_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function generateTotp(secretBase32: string, step: number): string {
+  const key = decodeBase32(secretBase32);
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac("sha1", key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const bin =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(bin % 1_000_000).padStart(6, "0");
+}
+
+function verifyEdgeTotp(secretBase32: string, code: string, lastUsedStep?: number | null): number | null {
+  const clean = (code || "").trim();
+  if (!/^\d{6}$/.test(clean)) return null;
+  const currentStep = Math.floor(Date.now() / 1000 / 30);
+  const candidateBuf = Buffer.from(clean, "utf8");
+  for (let delta = -1; delta <= 1; delta++) {
+    const step = currentStep + delta;
+    if (lastUsedStep !== null && lastUsedStep !== undefined && step <= lastUsedStep) continue;
+    const expected = Buffer.from(generateTotp(secretBase32, step), "utf8");
+    if (crypto.timingSafeEqual(candidateBuf, expected)) return step;
+  }
+  return null;
+}
+
+function hashEdgeRecoveryCode(code: string): string {
+  return crypto.createHash("sha256").update(code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "")).digest("hex");
+}
+
 // Authentication API Endpoints
 app.post("/api/auth/signup", async (req, res) => {
   const { email, password } = req.body;
@@ -837,7 +916,7 @@ app.post("/api/auth/signup", async (req, res) => {
 });
 
 app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password, totpCode, recoveryCode } = req.body;
   if (!email || !password) {
     res.status(400).send("Email and password are required");
     return;
@@ -885,6 +964,33 @@ app.post("/api/auth/login", async (req, res) => {
       await sendOtpEmail(email, otpCode);
       res.status(403).json({ error: "Email not verified", requiresVerification: true, email, otpSent: true });
       return;
+    }
+
+    // Enforce TOTP MFA if enabled on customer account
+    if (user.mfa_enabled === 1) {
+      if (!totpCode && !recoveryCode) {
+        res.status(403).json({ error: "MFA verification required", mfaRequired: true });
+        return;
+      }
+
+      if (totpCode) {
+        const matchedStep = user.mfa_secret ? verifyEdgeTotp(user.mfa_secret, String(totpCode), user.mfa_last_used_step) : null;
+        if (matchedStep === null) {
+          res.status(401).json({ error: "Invalid or replayed authenticator code" });
+          return;
+        }
+        await runCommand("UPDATE users SET mfa_last_used_step = ? WHERE id = ?", [matchedStep, user.id]);
+      } else if (recoveryCode) {
+        const hashes: string[] = user.mfa_recovery_codes ? JSON.parse(user.mfa_recovery_codes) : [];
+        const h = hashEdgeRecoveryCode(String(recoveryCode));
+        const idx = hashes.indexOf(h);
+        if (idx === -1) {
+          res.status(401).json({ error: "Invalid recovery code" });
+          return;
+        }
+        const remaining = [...hashes.slice(0, idx), ...hashes.slice(idx + 1)];
+        await runCommand("UPDATE users SET mfa_recovery_codes = ? WHERE id = ?", [JSON.stringify(remaining), user.id]);
+      }
     }
 
     const token = crypto.randomBytes(32).toString("hex");
@@ -1088,14 +1194,99 @@ app.post("/api/auth/reset-password", async (req, res) => {
 
 app.get("/api/auth/me", authenticateSession, async (req, res) => {
   try {
-    const user = await queryOne("SELECT email, email_verified FROM users WHERE id = ?", [(req as any).user.id]);
+    const user = await queryOne("SELECT email, email_verified, mfa_enabled FROM users WHERE id = ?", [(req as any).user.id]);
     if (!user) {
       res.status(404).send("User not found");
       return;
     }
-    res.json({ email: user.email, emailVerified: user.email_verified === 1 });
+    res.json({
+      email: user.email,
+      emailVerified: user.email_verified === 1,
+      mfaEnabled: user.mfa_enabled === 1,
+    });
   } catch (err) {
     res.status(500).send("Internal Server Error");
+  }
+});
+
+app.post("/api/auth/mfa/setup", authenticateSession, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+    const user = await queryOne("SELECT email, mfa_enabled FROM users WHERE id = ?", [userId]);
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    if (user.mfa_enabled === 1) {
+      res.status(400).json({ error: "MFA is already enabled" });
+      return;
+    }
+
+    const secret = encodeBase32(crypto.randomBytes(20));
+    const recoveryCodes = Array.from({ length: 10 }, () => {
+      const hex = crypto.randomBytes(5).toString("hex").toUpperCase();
+      return `${hex.slice(0, 5)}-${hex.slice(5)}`;
+    });
+    const hashedCodes = recoveryCodes.map(hashEdgeRecoveryCode);
+
+    await runCommand("UPDATE users SET mfa_secret = ?, mfa_recovery_codes = ? WHERE id = ?", [
+      secret,
+      JSON.stringify(hashedCodes),
+      userId,
+    ]);
+
+    const otpauthUri = `otpauth://totp/${encodeURIComponent(`Edge-OTA:${user.email}`)}?secret=${secret}&issuer=Edge-OTA&algorithm=SHA1&digits=6&period=30`;
+    res.json({ secret, otpauthUri, recoveryCodes });
+  } catch (err) {
+    res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+app.post("/api/auth/mfa/verify", authenticateSession, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+    const { code } = req.body || {};
+    const user = await queryOne("SELECT mfa_secret, mfa_last_used_step FROM users WHERE id = ?", [userId]);
+    if (!user?.mfa_secret) {
+      res.status(400).json({ error: "Run MFA setup first" });
+      return;
+    }
+
+    const step = verifyEdgeTotp(user.mfa_secret, String(code || ""), user.mfa_last_used_step);
+    if (step === null) {
+      res.status(401).json({ error: "Invalid authenticator code" });
+      return;
+    }
+
+    await runCommand("UPDATE users SET mfa_enabled = 1, mfa_last_used_step = ? WHERE id = ?", [step, userId]);
+    res.json({ success: true, mfaEnabled: true });
+  } catch (err) {
+    res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+app.post("/api/auth/mfa/disable", authenticateSession, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+    const { password, code } = req.body || {};
+    const user = await queryOne("SELECT password_hash, mfa_enabled, mfa_secret, mfa_last_used_step FROM users WHERE id = ?", [userId]);
+    if (!user || user.mfa_enabled !== 1) {
+      res.status(400).json({ error: "MFA is not enabled" });
+      return;
+    }
+    if (!password || !verifyPassword(String(password), user.password_hash)) {
+      res.status(401).json({ error: "Invalid password" });
+      return;
+    }
+    const step = user.mfa_secret ? verifyEdgeTotp(user.mfa_secret, String(code || ""), user.mfa_last_used_step) : null;
+    if (step === null) {
+      res.status(401).json({ error: "Invalid authenticator code" });
+      return;
+    }
+    await runCommand("UPDATE users SET mfa_enabled = 0, mfa_secret = NULL, mfa_recovery_codes = NULL, mfa_last_used_step = NULL WHERE id = ?", [userId]);
+    res.json({ success: true, mfaEnabled: false });
+  } catch (err) {
+    res.status(500).json({ error: "Internal Server Error" });
   }
 });
 

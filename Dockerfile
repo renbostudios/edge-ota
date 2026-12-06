@@ -1,4 +1,4 @@
-FROM node:20-alpine AS base
+FROM node:20.18.1-alpine3.21 AS base
 
 # Install pnpm 9 and dependencies needed for compilation
 RUN npm install -g pnpm@9 && apk add --no-cache python3 make g++
@@ -24,7 +24,7 @@ RUN pnpm --filter @edge-ota/server-node build
 # Use the compiled workspace from the builder stage directly
 
 # Runner image
-FROM node:20-alpine AS runner
+FROM node:20.18.1-alpine3.21 AS runner
 WORKDIR /app
 
 # Install runtime dependencies for better-sqlite3 if needed
