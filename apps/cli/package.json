@@ -38,17 +38,16 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "clean": "rm -rf dist",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test": "tsc --noEmit && tsup --silent && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "archiver": "^7.0.1",
     "commander": "^12.1.0"
   },
   "devDependencies": {
     "@renbostudios/edge-ota-core": "workspace:*",
-    "@types/archiver": "^6.0.2",
-    "@types/node": "^20.12.12",
+    "@types/node": "^20.19.43",
     "tsup": "^8.5.1",
-    "typescript": "^5.4.5"
+    "typescript": "^5.9.3"
   }
 }

@@ -20,6 +20,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import readline from "readline";
+import { createPublicKey } from "crypto";
 import { fileURLToPath } from "url";
 import {
   generateECDSAKeyPair,
@@ -80,7 +81,24 @@ function loadPrivateKey(projectId: string): string | null {
 function savePrivateKey(projectId: string, key: string): void {
   fs.mkdirSync(GLOBAL_KEYS_DIR, { recursive: true });
   const keyPath = path.join(GLOBAL_KEYS_DIR, `${projectId}.key`);
+  // Never destroy a signing key: keep the previous one next to the new one.
+  if (fs.existsSync(keyPath) && fs.readFileSync(keyPath, "utf-8").trim() !== key.trim()) {
+    fs.renameSync(keyPath, `${keyPath}.${Date.now()}.bak`);
+  }
   fs.writeFileSync(keyPath, key, { mode: 0o600 });
+}
+
+function publicKeyFor(privateKey: string): string | null {
+  try {
+    return createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString().trim();
+  } catch {
+    return null;
+  }
+}
+
+function sameKey(a: string | null | undefined, b: string | null | undefined): boolean {
+  const normalise = (pem?: string | null) => (pem || "").replace(/\s+/g, "");
+  return normalise(a) !== "" && normalise(a) === normalise(b);
 }
 
 // ─── Auto-load .env ───────────────────────────────────────────────────────────
@@ -406,7 +424,7 @@ function readAppJson(cwd: string): AppJsonConfig {
   const expo = data?.expo ?? {};
 
   // ── Runtime version ──
-  let runtimeVersion: string | undefined;
+  let runtimeVersion: string;
 
   if (typeof expo.runtimeVersion === "string") {
     runtimeVersion = expo.runtimeVersion;
@@ -438,7 +456,7 @@ function readAppJson(cwd: string): AppJsonConfig {
   } else {
     printErrorBox(
       "Unsupported expo.runtimeVersion in app.json",
-      `expo.runtimeVersion in app.json resolved to: ${JSON.stringify(runtimeVersion)}`,
+      `expo.runtimeVersion in app.json is ${JSON.stringify(expo.runtimeVersion)}`,
       [
         `EdgeOTA requires either a string (e.g. "1.0.0") or { "policy": "appVersion" }.`,
         `If using ${c.dim}"policy": "appVersion"${c.reset}, make sure ${c.bold}"expo.version"${c.reset} (e.g. "1.0.0") is defined in app.json.`
@@ -544,19 +562,23 @@ function askSecret(query: string): Promise<string> {
       process.stdin.setRawMode(true);
       process.stdin.resume();
       process.stdin.setEncoding("utf8");
-      process.stdin.on("data", function onData(ch: string) {
-        if (ch === "\r" || ch === "\n") {
-          process.stdin.setRawMode(false);
-          process.stdin.removeListener("data", onData);
-          process.stdout.write("\n");
-          resolve(input);
-        } else if (ch === "\u0003") {
-          process.exit(0);
-        } else if (ch === "\u007f") {
-          if (input.length > 0) { input = input.slice(0, -1); process.stdout.write("\b \b"); }
-        } else {
-          input += ch;
-          process.stdout.write("•");
+      process.stdin.on("data", function onData(chunk: string) {
+        // A paste arrives as one chunk, so handle it character by character.
+        for (const ch of chunk) {
+          if (ch === "\r" || ch === "\n") {
+            process.stdin.setRawMode(false);
+            process.stdin.removeListener("data", onData);
+            process.stdout.write("\n");
+            resolve(input);
+            return;
+          } else if (ch === "\u0003") {
+            process.exit(0);
+          } else if (ch === "\u007f") {
+            if (input.length > 0) { input = input.slice(0, -1); process.stdout.write("\b \b"); }
+          } else {
+            input += ch;
+            process.stdout.write("•");
+          }
         }
       });
     } else {
@@ -758,6 +780,41 @@ function resolveToken(): string | null {
   return null;
 }
 
+function serverOrigin(url?: string): string {
+  try {
+    const { origin } = new URL(url || DEFAULT_SERVER);
+    // The hosted API answers on both domains with the same accounts.
+    return origin === LEGACY_SERVER ? DEFAULT_SERVER : origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The server address comes from app.json, which may belong to someone else's
+ * repository. Only send the saved login to the server that issued it.
+ */
+function assertTokenMayGoTo(serverUrl: string): void {
+  if (process.env.EDGE_OTA_TOKEN) {
+    // Set on purpose for this run, usually in CI, so only say where it goes.
+    if (serverOrigin(serverUrl) !== DEFAULT_SERVER) {
+      console.log(`  ${c.dim}using EDGE_OTA_TOKEN with ${serverUrl}${c.reset}`);
+    }
+    return;
+  }
+  const savedServer = loadGlobalConfig()?.serverUrl;
+  if (serverOrigin(serverUrl) === serverOrigin(savedServer)) return;
+  printErrorBox(
+    "This project uses a different server",
+    `app.json points to ${serverUrl}, but you are logged in to ${savedServer || DEFAULT_SERVER}. Your login was not sent.`,
+    [
+      `If you trust this server, run ${c.cyan}edge-ota login -s ${serverUrl}${c.reset}`,
+      `Otherwise check ${c.bold}expo.updates.url${c.reset} and ${c.bold}expo.extra.edgeOtaServer${c.reset} in app.json.`
+    ]
+  );
+  process.exit(1);
+}
+
 // ─── Program ─────────────────────────────────────────────────────────────────
 
 const program = new Command();
@@ -856,19 +913,32 @@ ${c.bold}CI/CD Environments:${c.reset}
 
     spin.start("authenticating");
 
-    try {
-      const res = await fetch(`${serverUrl}/api/auth/login`, {
+    const login = (extra: Record<string, string> = {}) =>
+      fetch(`${serverUrl}/api/auth/login`, {
         method:  "POST",
         headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify({ email, password }),
+        body:    JSON.stringify({ email, password, ...extra }),
       });
+
+    try {
+      let res = await login();
+
+      if (res.status === 403) {
+        const detail = await res.clone().json().catch(() => ({})) as { mfaRequired?: boolean };
+        if (detail.mfaRequired) {
+          spin.stop();
+          const code = await ask(`  ${c.dim}authenticator or recovery code:${c.reset} `);
+          spin.start("verifying code");
+          res = await login(/^\d{6}$/.test(code) ? { totpCode: code } : { recoveryCode: code });
+        }
+      }
 
       if (!res.ok) {
         const text = await res.text();
         spin.fail("Authentication failed");
         if (res.status === 401) {
           printErrorBox(
-            "Invalid email or password",
+            text.includes("code") ? "Invalid authenticator or recovery code" : "Invalid email or password",
             text || "The credentials provided were rejected by the server.",
             [
               `Check your email and password for typos.`,
@@ -942,6 +1012,7 @@ program
   .command("init")
   .description("Register project on EdgeOTA, generate signing keys, and configure app.json")
   .option("-s, --server <url>", "EdgeOTA server URL (overrides logged-in server)")
+  .option("--rotate-key", "Replace the signing key of an existing project")
   .addHelpText("after", `
 ${c.bold}What this command does:${c.reset}
   1. Authenticates with your EdgeOTA server
@@ -974,6 +1045,7 @@ ${c.bold}Critical Next Step:${c.reset}
     const globalCfg = loadGlobalConfig();
     const serverUrl = (options.server || globalCfg?.serverUrl || DEFAULT_SERVER).replace(/\/$/, "");
     const cwd       = process.cwd();
+    assertTokenMayGoTo(serverUrl);
 
     // Fetch existing projects
     spin.start("fetching existing projects from server");
@@ -994,6 +1066,7 @@ ${c.bold}Critical Next Step:${c.reset}
 
     let projectId: string | null = null;
     let projectName = "";
+    let currentPublicKey = "";
 
     if (projects.length > 0) {
       const selectOptions = projects.map(p => ({
@@ -1013,12 +1086,38 @@ ${c.bold}Critical Next Step:${c.reset}
       if (selected) {
         projectId = selected.id;
         projectName = selected.name;
+        currentPublicKey = selected.public_key || "";
       }
     }
 
-    const keys = await generateECDSAKeyPair();
+    // Reuse this machine's key when the project already trusts it. Replacing a
+    // key locks out every teammate and CI job that still signs with the old one.
+    const localKey = projectId ? loadPrivateKey(projectId) : null;
+    const localPublicKey = localKey ? publicKeyFor(localKey) : null;
+    const reuseKey = !options.rotateKey && localKey && localPublicKey &&
+      (!currentPublicKey || sameKey(localPublicKey, currentPublicKey));
 
-    if (projectId) {
+    if (projectId && currentPublicKey && !reuseKey && !options.rotateKey) {
+      const keyPath = path.join(GLOBAL_KEYS_DIR, `${projectId}.key`);
+      printWarningBox(
+        `"${projectName}" already has a signing key`,
+        "This machine does not have the matching private key. Creating a new one stops teammates and CI from publishing until they get it.",
+        `To keep the current key, copy it from a teammate to ${keyPath}`
+      );
+      const answer = process.stdin.isTTY ? await ask(`  Replace the project's key? Type ${c.bold}replace${c.reset} to continue: `) : "";
+      if (answer.toLowerCase() !== "replace") {
+        console.log(`\n  Nothing was changed. Use ${c.cyan}edge-ota init --rotate-key${c.reset} to replace the key on purpose.\n`);
+        process.exit(1);
+      }
+    }
+
+    const keys = reuseKey
+      ? { privateKey: localKey!, publicKey: localPublicKey! }
+      : await generateECDSAKeyPair();
+
+    if (projectId && reuseKey && currentPublicKey) {
+      console.log(`  ${c.green}✓${c.reset}  using the existing signing key for "${projectName}"`);
+    } else if (projectId) {
       // Re-initialize existing project: update public key on the server
       spin.start(`associating project "${projectName}"`);
       try {
@@ -1172,6 +1271,7 @@ ${c.bold}How It Works:${c.reset}
     // Auto-detect from app.json
     const appCfg = readAppJson(cwd);
     const { serverUrl, projectId } = appCfg;
+    assertTokenMayGoTo(serverUrl);
     const runtimeVersion = options.runtime || appCfg.runtimeVersion;
 
     if (isLegacyEdgeOtaHost(serverUrl)) {
@@ -1277,28 +1377,38 @@ ${c.bold}How It Works:${c.reset}
     // Upload static media assets to server if any
     if (mediaAssets.length > 0 && !options.dryRun) {
       spin.start(`uploading ${mediaAssets.length} static asset(s)`);
+      // A release that points at missing files breaks the app, so stop here
+      // unless every asset was stored. Batches stay below the server's limits.
+      const uniqueAssets = [...new Map(mediaAssets.map(a => [a.hash, a])).values()];
+      const batchSize = 100;
       try {
-        const assetForm = new FormData();
-        for (const ma of mediaAssets) {
-          const fileBuf = fs.readFileSync(ma.localPath);
-          assetForm.append("assets", new Blob([fileBuf], { type: ma.contentType }), path.basename(ma.localPath));
+        for (let i = 0; i < uniqueAssets.length; i += batchSize) {
+          const assetForm = new FormData();
+          for (const ma of uniqueAssets.slice(i, i + batchSize)) {
+            const fileBuf = fs.readFileSync(ma.localPath);
+            assetForm.append("assets", new Blob([fileBuf], { type: ma.contentType }), path.basename(ma.localPath));
+          }
+          const assetRes = await fetch(`${serverUrl}/api/assets/upload`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              ...(projectId ? { "X-Project-Id": projectId } : {})
+            },
+            body: assetForm
+          });
+          if (!assetRes.ok) {
+            throw new Error(`server returned HTTP ${assetRes.status}: ${(await assetRes.text()).slice(0, 200)}`);
+          }
         }
-        const assetUploadUrl = `${serverUrl}/api/assets/upload`;
-        const assetRes = await fetch(assetUploadUrl, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            ...(projectId ? { "X-Project-Id": projectId } : {})
-          },
-          body: assetForm
-        });
-        if (assetRes.ok) {
-          spin.stop(`synced ${mediaAssets.length} static asset(s)`);
-        } else {
-          spin.stop(`asset sync notice: server returned HTTP ${assetRes.status}`);
-        }
+        spin.stop(`synced ${mediaAssets.length} static asset(s)`);
       } catch (assetErr: any) {
-        spin.stop(`asset sync: ${c.dim}${assetErr.message}${c.reset}`);
+        spin.fail("Asset upload failed");
+        printErrorBox(
+          "Assets could not be uploaded",
+          assetErr.message,
+          `Nothing was published. Fix the problem and run ${c.cyan}edge-ota push${c.reset} again.`
+        );
+        process.exit(1);
       }
     }
 
@@ -1385,7 +1495,13 @@ ${c.bold}How It Works:${c.reset}
       if (!response.ok) {
         const text = await response.text();
         spin.fail(`Upload failed (HTTP ${response.status})`);
-        if (response.status === 401) {
+        if (response.status === 401 && text.includes("signature")) {
+          printErrorBox(
+            "Signature rejected",
+            "The private key on this machine does not match the project's public key.",
+            `Copy the current key from a teammate, or run ${c.cyan}edge-ota init --rotate-key${c.reset} to replace it.`
+          );
+        } else if (response.status === 401) {
           printErrorBox(
             "Authentication expired",
             "Your session token is no longer valid.",
@@ -1423,6 +1539,9 @@ ${c.bold}How It Works:${c.reset}
       console.log(`  id         ${c.dim}${body.updateId || "—"}${c.reset}`);
       console.log(`  channel    ${options.channel}`);
       console.log(`  runtime(s) ${runtimesDisplay}`);
+      if (body.channelPinned) {
+        console.log(`  ${c.yellow}⚠${c.reset}  channel "${options.channel}" is pinned to another release, so devices will not get this one until you unpin it`);
+      }
       if (mediaAssets.length > 0) {
         console.log(`  assets     ${mediaAssets.length} static asset(s) linked`);
       }
@@ -1463,6 +1582,7 @@ ${c.bold}Examples:${c.reset}
     const cwd    = process.cwd();
     const appCfg = readAppJson(cwd);
     const { serverUrl, projectId } = appCfg;
+    assertTokenMayGoTo(serverUrl);
 
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     if (projectId) headers["x-project-id"] = projectId;

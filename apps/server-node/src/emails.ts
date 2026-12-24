@@ -1,4 +1,4 @@
-// Conduit Mail Service & Edge-OTA Brand Email Templates
+// Conduit Mail Service & EdgeOTA Brand Email Templates
 // Reference: https://conduit.renbo.site/llms-full.txt
 
 const CONDUIT_API_BASE = process.env.CONDUIT_API_BASE || "https://api.conduit.renbo.site";
@@ -108,7 +108,7 @@ const ACCENT_HEX: Record<BrandAccent, string> = {
 };
 
 /**
- * Renders the unified Edge-OTA CRT Terminal email layout matching the dashboard UI.
+ * Renders the unified EdgeOTA CRT Terminal email layout matching the dashboard UI.
  */
 export function renderBrandEmailLayout(props: BrandLayoutProps): string {
   const accentColor = ACCENT_HEX[props.accent || "green"];
@@ -189,7 +189,7 @@ export function renderBrandEmailLayout(props: BrandLayoutProps): string {
                 <tr>
                   <td align="left" valign="middle">
                     <a href="${DASHBOARD_URL}" style="text-decoration:none;color:#FFFFFF;font-family:${displayStack};font-size:20px;font-weight:bold;letter-spacing:1px;">
-                      <span style="color:#81C784;">&#9618;</span> EDGE-OTA
+                      <span style="color:#81C784;">&#9618;</span> EDGEOTA
                     </a>
                   </td>
                   <td align="right" valign="middle">
@@ -255,7 +255,7 @@ export function renderBrandEmailLayout(props: BrandLayoutProps): string {
               <table width="100%" cellpadding="0" cellspacing="0" role="presentation">
                 <tr>
                   <td align="left" style="font-family:${fontStack};font-size:10px;color:#555555;letter-spacing:1px;">
-                    &copy; 2026 <a href="${DASHBOARD_URL}" style="color:#888888;text-decoration:none;">EDGE-OTA</a>
+                    &copy; 2026 <a href="${DASHBOARD_URL}" style="color:#888888;text-decoration:none;">EDGEOTA</a>
                   </td>
                   <td align="right" style="font-family:${fontStack};font-size:10px;color:#555555;letter-spacing:1px;">
                     BUILT BY <a href="https://renbostudios.com" style="color:#FFFFFF;text-decoration:none;font-weight:bold;">RENBO STUDIOS</a>
@@ -307,7 +307,7 @@ export async function sendOtpEmail(email: string, code: string): Promise<boolean
   const fontStack = "'Share Tech Mono', 'Geist Mono', 'Courier New', Courier, monospace";
   const bodyHtml = `
     <p style="margin:0 0 16px 0;color:#CCCCCC;">
-      Use the 6-digit verification code below to verify <strong style="color:#FFFFFF;">${escapeHtml(email)}</strong> on your Edge-OTA console.
+      Use the 6-digit verification code below to verify <strong style="color:#FFFFFF;">${escapeHtml(email)}</strong> on your EdgeOTA console.
     </p>
     <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="background-color:#000000;border:1px solid #81C784;padding:20px 24px;text-align:center;">
       <tr>
@@ -323,7 +323,7 @@ export async function sendOtpEmail(email: string, code: string): Promise<boolean
     </table>`;
 
   const html = renderBrandEmailLayout({
-    preheader: `Your Edge-OTA verification code is ${code}`,
+    preheader: `Your EdgeOTA verification code is ${code}`,
     category: "EMAIL VERIFICATION",
     statusBadge: "AUTH // OTP",
     accent: "green",
@@ -334,7 +334,7 @@ export async function sendOtpEmail(email: string, code: string): Promise<boolean
 
   return sendConduitEmail({
     to: email,
-    subject: `${code} is your verification code — Edge-OTA`,
+    subject: `${code} is your verification code — EdgeOTA`,
     html,
     tag: "OTP",
   });
@@ -347,7 +347,7 @@ export async function sendPasswordResetOtpEmail(email: string, code: string): Pr
   const fontStack = "'Share Tech Mono', 'Geist Mono', 'Courier New', Courier, monospace";
   const bodyHtml = `
     <p style="margin:0 0 16px 0;color:#CCCCCC;">
-      A password reset was requested for your Edge-OTA account (<strong style="color:#FFFFFF;">${escapeHtml(email)}</strong>). Enter the recovery code below to set a new password:
+      A password reset was requested for your EdgeOTA account (<strong style="color:#FFFFFF;">${escapeHtml(email)}</strong>). Enter the recovery code below to set a new password:
     </p>
     <table width="100%" cellpadding="0" cellspacing="0" role="presentation" style="background-color:#000000;border:1px solid #FFAA00;padding:20px 24px;text-align:center;">
       <tr>
@@ -363,7 +363,7 @@ export async function sendPasswordResetOtpEmail(email: string, code: string): Pr
     </table>`;
 
   const html = renderBrandEmailLayout({
-    preheader: `Your Edge-OTA password reset code is ${code}`,
+    preheader: `Your EdgeOTA password reset code is ${code}`,
     category: "ACCOUNT RECOVERY",
     statusBadge: "SECURITY // RESET",
     accent: "amber",
@@ -376,7 +376,7 @@ export async function sendPasswordResetOtpEmail(email: string, code: string): Pr
 
   return sendConduitEmail({
     to: email,
-    subject: `${code} — Reset your Edge-OTA password`,
+    subject: `${code} — Reset your EdgeOTA password`,
     html,
     tag: "PasswordResetOTP",
   });
@@ -388,7 +388,7 @@ export async function sendPasswordResetOtpEmail(email: string, code: string): Pr
 export async function sendPasswordChangedEmail(email: string): Promise<boolean> {
   const bodyHtml = `
     <p style="margin:0 0 12px 0;color:#CCCCCC;">
-      The password for your Edge-OTA account (<strong style="color:#FFFFFF;">${escapeHtml(email)}</strong>) was just updated, and all previous sessions have been signed out.
+      The password for your EdgeOTA account (<strong style="color:#FFFFFF;">${escapeHtml(email)}</strong>) was just updated, and all previous sessions have been signed out.
     </p>
     ${renderKeyValueBox([
       { label: "Account", value: email },
@@ -397,7 +397,7 @@ export async function sendPasswordChangedEmail(email: string): Promise<boolean> 
     ])}`;
 
   const html = renderBrandEmailLayout({
-    preheader: "Your Edge-OTA account password has been updated.",
+    preheader: "Your EdgeOTA account password has been updated.",
     category: "SECURITY AUDIT",
     statusBadge: "AUTH // UPDATED",
     accent: "green",
@@ -410,7 +410,7 @@ export async function sendPasswordChangedEmail(email: string): Promise<boolean> 
 
   return sendConduitEmail({
     to: email,
-    subject: "Security Alert: Your Edge-OTA password was changed",
+    subject: "Security Alert: Your EdgeOTA password was changed",
     html,
     tag: "PasswordChanged",
   });
@@ -442,11 +442,11 @@ export async function sendWelcomeEmail(email: string): Promise<boolean> {
     </table>`;
 
   const html = renderBrandEmailLayout({
-    preheader: "Welcome to Edge-OTA — Zero-SDK OTA Updates for Expo React Native.",
+    preheader: "Welcome to EdgeOTA — Zero-SDK OTA Updates for Expo React Native.",
     category: "SYSTEM ONBOARDING",
     statusBadge: "ACCOUNT // VERIFIED",
     accent: "green",
-    heading: "WELCOME TO EDGE-OTA",
+    heading: "WELCOME TO EDGEOTA",
     bodyHtml,
     ctaLabel: "LAUNCH CONSOLE",
     ctaUrl: `${DASHBOARD_URL}/onboarding`,
@@ -455,7 +455,7 @@ export async function sendWelcomeEmail(email: string): Promise<boolean> {
 
   return sendConduitEmail({
     to: email,
-    subject: "Welcome to Edge-OTA — Quickstart Guide",
+    subject: "Welcome to EdgeOTA — Quickstart Guide",
     html,
     tag: "Welcome",
   });
@@ -477,7 +477,7 @@ export async function sendInviteEmail(
 
   const bodyHtml = `
     <p style="margin:0 0 14px 0;color:#CCCCCC;">
-      <strong style="color:#81C784;">${escapeHtml(inviterEmail)}</strong> has invited you to collaborate on the project <strong style="color:#FFAA00;">${escapeHtml(projectName)}</strong> on Edge-OTA.
+      <strong style="color:#81C784;">${escapeHtml(inviterEmail)}</strong> has invited you to collaborate on the project <strong style="color:#FFAA00;">${escapeHtml(projectName)}</strong> on EdgeOTA.
     </p>
     ${renderKeyValueBox([
       { label: "Project", value: projectName, highlight: "amber" },
@@ -487,7 +487,7 @@ export async function sendInviteEmail(
     ])}`;
 
   const html = renderBrandEmailLayout({
-    preheader: `${inviterEmail} invited you to join ${projectName} on Edge-OTA`,
+    preheader: `${inviterEmail} invited you to join ${projectName} on EdgeOTA`,
     category: "TEAM INVITATION",
     statusBadge: `ROLE // ${roleDisplay}`,
     accent: "green",
@@ -502,7 +502,7 @@ export async function sendInviteEmail(
 
   return sendConduitEmail({
     to: email,
-    subject: `You're invited to ${projectName} — Edge-OTA`,
+    subject: `You're invited to ${projectName} — EdgeOTA`,
     html,
     tag: "TeamInvite",
     cc: ccList,
@@ -532,7 +532,7 @@ export async function sendInviteAcceptedEmail(
     ])}`;
 
   const html = renderBrandEmailLayout({
-    preheader: `${memberEmail} joined ${projectName} on Edge-OTA`,
+    preheader: `${memberEmail} joined ${projectName} on EdgeOTA`,
     category: "TEAM ACCESS UPDATE",
     statusBadge: "MEMBER // ACTIVE",
     accent: "green",
@@ -544,7 +544,7 @@ export async function sendInviteAcceptedEmail(
 
   return sendConduitEmail({
     to: ownerEmail,
-    subject: `${memberEmail} joined ${projectName} — Edge-OTA`,
+    subject: `${memberEmail} joined ${projectName} — EdgeOTA`,
     html,
     tag: "TeamInviteAccepted",
     cc: [memberEmail, ...ccEmails],
@@ -562,7 +562,7 @@ export async function sendMemberRemovedEmail(
 ): Promise<boolean> {
   const bodyHtml = `
     <p style="margin:0 0 14px 0;color:#CCCCCC;">
-      Your team access to project <strong style="color:#FFAA00;">${escapeHtml(projectName)}</strong> on Edge-OTA has been revoked by the workspace administrator.
+      Your team access to project <strong style="color:#FFAA00;">${escapeHtml(projectName)}</strong> on EdgeOTA has been revoked by the workspace administrator.
     </p>
     ${renderKeyValueBox([
       { label: "Project", value: projectName },
@@ -571,7 +571,7 @@ export async function sendMemberRemovedEmail(
     ])}`;
 
   const html = renderBrandEmailLayout({
-    preheader: `Your access to ${projectName} on Edge-OTA has been removed`,
+    preheader: `Your access to ${projectName} on EdgeOTA has been removed`,
     category: "TEAM ACCESS UPDATE",
     statusBadge: "ACCESS // REVOKED",
     accent: "red",
@@ -584,7 +584,7 @@ export async function sendMemberRemovedEmail(
 
   return sendConduitEmail({
     to: memberEmail,
-    subject: `Access removed for ${projectName} — Edge-OTA`,
+    subject: `Access removed for ${projectName} — EdgeOTA`,
     html,
     tag: "TeamMemberRemoved",
     cc: ccList,
@@ -614,7 +614,7 @@ export async function sendProTrialActivatedEmail(
       { label: "Project", value: projectName },
       { label: "Plan Tier", value: "PRO TIER (30-DAY TRIAL)", highlight: "amber" },
       { label: "MAU Quota", value: "250,000 MAU / month", highlight: "green" },
-      { label: "Edge Bandwidth", value: "UNLIMITED (Zero Egress)", highlight: "green" },
+      { label: "Bandwidth", value: "NO PER-GB CHARGE", highlight: "green" },
       { label: "Trial Valid Until", value: formattedEnd },
     ])}`;
 
@@ -631,7 +631,7 @@ export async function sendProTrialActivatedEmail(
 
   return sendConduitEmail({
     to: email,
-    subject: `Pro Tier Activated for ${projectName} — Edge-OTA`,
+    subject: `Pro Tier Activated for ${projectName} — EdgeOTA`,
     html,
     tag: "ProTrialActivated",
     cc: ccEmails,
@@ -653,7 +653,7 @@ export async function sendProTrialExpiredEmail(
     ${renderKeyValueBox([
       { label: "Project", value: projectName },
       { label: "Current Plan", value: "FREE TIER", highlight: "amber" },
-      { label: "MAU Limit", value: "20,000 MAU / month" },
+      { label: "MAU Limit", value: "10,000 MAU / month" },
       { label: "Bandwidth Quota", value: "200 GB" },
     ])}`;
 
@@ -670,7 +670,7 @@ export async function sendProTrialExpiredEmail(
 
   return sendConduitEmail({
     to: email,
-    subject: `Pro Trial ended for ${projectName} — Edge-OTA`,
+    subject: `Pro Trial ended for ${projectName} — EdgeOTA`,
     html,
     tag: "ProTrialExpired",
     cc: ccEmails,
@@ -690,7 +690,7 @@ export async function sendApiKeyAlertEmail(
   const isCreated = action === "created";
   const bodyHtml = `
     <p style="margin:0 0 14px 0;color:#CCCCCC;">
-      A CI/CD API deploy token was <strong style="color:${isCreated ? "#81C784" : "#FF6B6B"};">${action}</strong> on your Edge-OTA account.
+      A CI/CD API deploy token was <strong style="color:${isCreated ? "#81C784" : "#FF6B6B"};">${action}</strong> on your EdgeOTA account.
     </p>
     ${renderKeyValueBox([
       { label: "Token Label", value: label },
@@ -701,7 +701,7 @@ export async function sendApiKeyAlertEmail(
     ])}`;
 
   const html = renderBrandEmailLayout({
-    preheader: `API key "${label}" (${prefix}) was ${action} on your Edge-OTA account`,
+    preheader: `API key "${label}" (${prefix}) was ${action} on your EdgeOTA account`,
     category: "ACCESS CONTROL",
     statusBadge: isCreated ? "KEY // CREATED" : "KEY // REVOKED",
     accent: isCreated ? "green" : "red",
@@ -714,7 +714,7 @@ export async function sendApiKeyAlertEmail(
 
   return sendConduitEmail({
     to: email,
-    subject: `Security Notice: API Key "${label}" ${action} — Edge-OTA`,
+    subject: `Security Notice: API Key "${label}" ${action} — EdgeOTA`,
     html,
     tag: `ApiKey_${action}`,
   });
@@ -752,7 +752,7 @@ export async function sendPublicKeyUpdatedEmail(
 
   return sendConduitEmail({
     to: email,
-    subject: `Code-signing public key updated for ${projectName} — Edge-OTA`,
+    subject: `Code-signing public key updated for ${projectName} — EdgeOTA`,
     html,
     tag: "PublicKeyUpdated",
     cc: ccEmails,
@@ -814,7 +814,7 @@ export async function sendProductionDeployEmail(
 
   return sendConduitEmail({
     to: ownerEmail,
-    subject: `${isRollback ? "[Rollback]" : "[Deployed]"} ${projectName} #${shortId} on /${info.channel} — Edge-OTA`,
+    subject: `${isRollback ? "[Rollback]" : "[Deployed]"} ${projectName} #${shortId} on /${info.channel} — EdgeOTA`,
     html,
     tag: isRollback ? "ReleaseRollback" : "ProductionDeploy",
     cc: ccEmails,
@@ -858,12 +858,12 @@ export async function sendFatalCrashAlertEmail(
     bodyHtml,
     ctaLabel: "OPEN RELEASES & ROLLBACK",
     ctaUrl: `${DASHBOARD_URL}/releases`,
-    footerNote: "You can immediately roll back to a previous known-good release from the Edge-OTA Releases console.",
+    footerNote: "You can immediately roll back to a previous known-good release from the EdgeOTA Releases console.",
   });
 
   return sendConduitEmail({
     to: ownerEmail,
-    subject: `[ALERT] OTA Fatal Crash detected on ${projectName} — Edge-OTA`,
+    subject: `[ALERT] OTA Fatal Crash detected on ${projectName} — EdgeOTA`,
     html,
     tag: "FatalCrashAlert",
     cc: ccEmails,
@@ -922,7 +922,7 @@ export async function sendDomainMigrationEmail(email: string): Promise<boolean> 
     category: "PLATFORM MIGRATION",
     statusBadge: "NOTICE // RENBO.DEV",
     accent: "amber",
-    heading: "EDGE-OTA HAS MOVED TO RENBO.DEV",
+    heading: "EDGEOTA HAS MOVED TO RENBO.DEV",
     bodyHtml,
     ctaLabel: "VIEW MIGRATION GUIDE",
     ctaUrl: `${DASHBOARD_URL}/migration`,

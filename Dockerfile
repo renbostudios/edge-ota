@@ -1,7 +1,7 @@
-FROM node:20.18.1-alpine3.21 AS base
+FROM node:24-alpine AS base
 
-# Install pnpm 9 and dependencies needed for compilation
-RUN npm install -g pnpm@9 && apk add --no-cache python3 make g++
+# Install pnpm and dependencies needed for compilation
+RUN npm install -g pnpm@10.27.0 && apk add --no-cache python3 make g++
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ COPY packages/core/package.json ./packages/core/
 COPY apps/server-node/package.json ./apps/server-node/
 
 # Install dependencies (including devDependencies to compile TypeScript and native better-sqlite3)
-RUN pnpm install --no-frozen-lockfile
+RUN pnpm install --frozen-lockfile
 
 # Copy workspace source files
 COPY packages/core ./packages/core
@@ -24,7 +24,7 @@ RUN pnpm --filter @edge-ota/server-node build
 # Use the compiled workspace from the builder stage directly
 
 # Runner image
-FROM node:20.18.1-alpine3.21 AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 
 # Install runtime dependencies for better-sqlite3 if needed

@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Zero-SDK, serverless, self-hostable OTA update CLI for Expo & React Native</strong><br>
-  Push cryptographically signed JS bundles to Cloudflare Edge or your own VPS with zero egress fees.
+  Publish signed JS bundles to the hosted service, your own Docker server, or Cloudflare Workers.
 </p>
 
 <p align="center">
@@ -33,10 +33,10 @@
 ## Highlights
 
 - **Zero-SDK Footprint**: Powered natively by the official `expo-updates` library already inside your Expo app. No proprietary runtime agents, binary bloat, or invasive hooks.
-- **Zero Egress Bandwidth Fees**: Store and distribute bundles via Cloudflare R2 and Workers. High-concurrency global cache invalidation without per-gigabyte bandwidth penalties.
-- **Hardware-Grade Code Signing**: Every Hermes bundle is signed locally using ECDSA P-256 (`prime256v1`). Your private key is stored securely in `~/.config/edge-ota/keys/` and never leaves your machine.
+- **No Per-Gigabyte Charges**: Flat hosted plans. Self-host on Cloudflare Workers and files are served from R2, which has no egress fees.
+- **Signed Releases**: Every release is signed locally using ECDSA P-256 (`prime256v1`). Your private key is stored securely in `~/.config/edge-ota/keys/` and never leaves your machine.
 - **Multi-Runtime Matrix Updates**: Target multiple native app versions simultaneously in a single command (`--runtime 1.0.0,1.0.1,1.0.2`).
-- **100% Protocol v1 Compliant**: Produces standard RFC multipart/mixed manifests and Structured Field Values (`SFV`) signature headers expected by Expo clients.
+- **Expo Updates Protocol v1**: Produces the multipart/mixed manifests the official Expo client expects.
 - **True Open-Core & Self-Hostable**: Deploy on your own Cloudflare account (`apps/worker-oss`) or Docker VPS (`apps/server-node`), or connect directly to the hosted cloud at [ota.renbo.dev](https://ota.renbo.dev).
 
 ---
@@ -126,11 +126,11 @@ edge-ota <command> [options]
 
 | Command | Description | Common Flags |
 | :--- | :--- | :--- |
-| `edge-ota login` | Authenticate and save credentials globally | `--server <url>`, `--email <email>` |
+| `edge-ota login` | Authenticate and save credentials globally | `--server <url>` |
 | `edge-ota logout` | Clear stored authentication session | — |
-| `edge-ota init` | Register project, generate keys, & configure `app.json` | `--server <url>` |
+| `edge-ota init` | Register project, generate keys, & configure `app.json` | `--server <url>`, `--rotate-key` |
 | `edge-ota push` | Export Hermes bundle, sign locally, and publish | `--channel <name>`, `--runtime <ver>`, `--platform <p>`, `--dry-run` |
-| `edge-ota status` | Inspect recent releases, channels, and deployments | `--limit <n>`, `--channel <name>` |
+| `edge-ota status` | Inspect recent releases, channels, and deployments | `--limit <n>` |
 | `edge-ota keygen` | Generate a standalone ECDSA P-256 key pair to stdout | — |
 
 ### Advanced Workflows
@@ -170,19 +170,19 @@ edge-ota push --skip-export --channel production
 
   edge-ota push ────────────────►   POST /api/updates
                                      (ECDSA verified)
-                                     (stores bundle & assets in R2)
+                                     (stores bundle & assets)
                                                      ◄─────────────── GET /api/updates
                                                                        (expo-updates client)
-                                                     ────────────────► Signed Multipart Manifest
+                                                     ────────────────► Multipart Manifest
                                                      ◄─────────────── GET /api/assets/:hash
                                                                        (downloads bundle)
-                                                                       (app reloads silently)
+                                                                       (applied on next launch)
 ```
 
-1. **Local Compilation & Signing**: `edge-ota push` runs `expo export` to produce Hermes bytecode bundles, hashes static assets with SHA-256, and signs the bundle manifest locally with your private ECDSA P-256 key.
-2. **Edge Verification**: The EdgeOTA API validates the cryptographic signature against the registered public key and confirms all asset hashes before accepting the release.
-3. **Multipart Manifest Protocol**: When client devices check for updates, the EdgeOTA backend generates an official Expo Updates Protocol v1 `multipart/mixed` response with `expo-signature` headers.
-4. **Silent Edge Delivery**: The client downloads diffed assets directly from Cloudflare R2 edge locations with zero latency and applies the update on next launch.
+1. **Local Compilation & Signing**: `edge-ota push` runs `expo export` to produce Hermes bytecode bundles, hashes static assets with SHA-256, and signs the release locally with your private ECDSA P-256 key.
+2. **Verification on Publish**: The server checks the signature against the registered public key, checks the bundle's hash, and refuses a release whose assets were not all uploaded.
+3. **Multipart Manifest Protocol**: When client devices check for updates, the EdgeOTA backend generates an official Expo Updates Protocol v1 `multipart/mixed` response.
+4. **Delivery**: The client downloads the files it does not have yet, checks each one against its SHA-256 hash, and applies the update on next launch.
 
 ---
 
@@ -194,7 +194,7 @@ edge-ota push --skip-export --channel production
 {
   "expo": {
     "updates": {
-      "url": "https://ota.renbo.dev/api/projects/<projectId>/updates",
+      "url": "https://api.ota.renbo.dev/api/projects/<projectId>/updates",
       "checkAutomatically": "ON_LOAD",
       "fallbackToCacheTimeout": 30000,
       "requestHeaders": {
@@ -203,7 +203,7 @@ edge-ota push --skip-export --channel production
     },
     "runtimeVersion": "1.0.0",
     "extra": {
-      "edgeOtaServer": "https://ota.renbo.dev",
+      "edgeOtaServer": "https://api.ota.renbo.dev",
       "edgeOtaPublicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...\n-----END PUBLIC KEY-----"
     }
   }
@@ -216,41 +216,62 @@ edge-ota push --skip-export --channel production
 
 EdgeOTA is 100% open-core. You can host the entire platform on your own cloud infrastructure:
 
-### Option 1: Cloudflare Worker + D1 + R2 (Recommended)
+### Option 1: Cloudflare Worker + D1 + R2
 
-Deploy a global serverless OTA engine with zero egress fees:
+One worker serves one app. It has no dashboard: you publish with the CLI.
 
 ```bash
+git clone https://github.com/renbostudios/edge-ota.git
+cd edge-ota && pnpm install && pnpm --filter @renbostudios/edge-ota-core build
 cd apps/worker-oss
-npm install
 
-# Create Cloudflare D1 database and R2 storage bucket
+# Create the database and storage, then put the database id in wrangler.toml
 npx wrangler d1 create edge-ota-db
 npx wrangler r2 bucket create edge-ota-assets
+npx wrangler d1 execute edge-ota-db --remote --file=schema.sql
 
-# Deploy to Cloudflare Edge
+# Create a signing key pair and a long random upload token, then store them
+edge-ota keygen
+npx wrangler secret put PUBLIC_KEY
+npx wrangler secret put UPLOAD_TOKEN
+
 npx wrangler deploy
 ```
 
-### Option 2: Docker Compose (Node.js + SQLite / Postgres)
+In your app, set `expo.updates.url` to `https://<your-worker>/api/projects/<any-name>/updates` and save
+the private key as `~/.config/edge-ota/keys/<any-name>.key`. Then publish:
 
-Deploy anywhere with a single container stack:
+```bash
+EDGE_OTA_TOKEN="<your upload token>" edge-ota push
+```
+
+To pin a channel to one release, set `active_release_id` and `pinned = 1` on its row in the `channels` table.
+Databases created before `pinned` existed need `ALTER TABLE channels ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`.
+
+### Option 2: Docker (Node.js + SQLite / Postgres)
+
+Runs many projects, users and teams. Data lives in one volume:
 
 ```bash
 git clone https://github.com/renbostudios/edge-ota.git
 cd edge-ota
-docker compose up -d
+docker build -t edge-ota .
+docker run -d -p 3020:3000 -v edge-ota-data:/data -e DATA_DIR=/data \
+  -e ADMIN_EMAIL=you@example.com -e ADMIN_PASSWORD="<at least 16 characters>" edge-ota
+
+edge-ota login --server http://localhost:3020
 ```
 
-The Node.js server will boot on port `3000` with automated database migrations and local asset storage.
+It uses SQLite unless you set `DATABASE_URL` to a Postgres address. If that database cannot be reached the
+server stops instead of starting with an empty one; set `ALLOW_SQLITE_FALLBACK=1` to change that.
 
 ---
 
 ## Security Model
 
-- **ECDSA P-256 Code Signing**: Every bundle is cryptographically verified before serving. Tampered bundles or unauthorized uploads are rejected by the backend.
+- **Signed Releases (ECDSA P-256)**: The server refuses any release that was not signed with your project's private key. A stolen password or API key is not enough to publish.
+- **What Devices Check**: Devices download over HTTPS and check each file against its SHA-256 hash. They do not check the publisher's signature themselves, so they trust the update server.
 - **Local Key Storage**: Private keys are stored on your local disk at `~/.config/edge-ota/keys/<projectId>.key` with restrictive `0600` file permissions. Private keys are never uploaded to EdgeOTA servers.
-- **Structured Field Values**: Signatures are serialized according to RFC 8941 Structured Field Values (`expo-signature="sig=..."`).
 
 ---
 
@@ -283,7 +304,7 @@ android:usesCleartextTraffic="true"
 ```
 And forward the port over ADB:
 ```bash
-adb reverse tcp:3000 tcp:3000
+adb reverse tcp:3020 tcp:3020
 ```
 </details>
 

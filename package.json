@@ -16,15 +16,15 @@
     "dev:worker": "pnpm --filter @edge-ota/worker-oss dev",
     "dev:server": "pnpm --filter @edge-ota/server-node dev",
     "build": "pnpm -r build",
-    "lint": "pnpm -r lint",
+    "test": "pnpm build && pnpm -r --workspace-concurrency=1 test",
     "clean": "pnpm -r clean",
     "changeset": "changeset",
     "ci:version": "changeset version",
     "ci:publish": "changeset publish"
   },
   "devDependencies": {
-    "@changesets/cli": "^3.0.1",
-    "typescript": "^5.4.5"
+    "@changesets/cli": "^3.2.0",
+    "typescript": "^5.9.3"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

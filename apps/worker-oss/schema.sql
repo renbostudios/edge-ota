@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS channels (
   rollout           INTEGER NOT NULL DEFAULT 100,
   runtime           TEXT NOT NULL DEFAULT '',
   active_release_id TEXT,
+  -- 1 = always serve active_release_id, 0 = serve the newest matching release
+  pinned            INTEGER NOT NULL DEFAULT 0,
   target_platform   TEXT NOT NULL DEFAULT 'all',
   created_at        TEXT NOT NULL
 );

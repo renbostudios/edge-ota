@@ -2,19 +2,21 @@
   "name": "@edge-ota/worker-oss",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev src/index.ts",
     "deploy": "wrangler deploy src/index.ts",
     "build": "wrangler deploy --dry-run --outdir dist",
+    "test": "tsc --noEmit && node --test test/*.test.mjs",
     "clean": "rm -rf dist .wrangler"
   },
   "dependencies": {
     "@renbostudios/edge-ota-core": "workspace:*"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20240512.0",
-    "typescript": "^5.4.5",
-    "wrangler": "^3.57.1"
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^3.114.17"
   }
 }

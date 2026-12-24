@@ -12,6 +12,14 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      # Empty: refuse to start when DATABASE_URL is set but unreachable. 1: use the local SQLite file instead.
+      - ALLOW_SQLITE_FALLBACK=${ALLOW_SQLITE_FALLBACK:-}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
     volumes:
       - ./data/uploads:/app/apps/server-node/uploads
       - ./data/updates.db:/app/apps/server-node/updates.db

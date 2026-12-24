@@ -1,4 +1,4 @@
-import { generateExpoManifest, createExpoHeaders, buildMultipartManifestBody, verifyPayload, signPayload } from "@renbostudios/edge-ota-core";
+import { generateExpoManifest, createExpoHeaders, buildMultipartManifestBody, verifyPayload, signPayload, sha256Hex } from "@renbostudios/edge-ota-core";
 
 export interface Env {
   DB: D1Database;
@@ -7,6 +7,15 @@ export interface Env {
   PUBLIC_KEY: string;
   /** ECDSA P-256 PEM private key — used to sign manifests served to devices */
   PRIVATE_KEY: string;
+  /** Shared secret the CLI sends as EDGE_OTA_TOKEN. Uploads are refused without it. */
+  UPLOAD_TOKEN: string;
+}
+
+interface AssetEntry {
+  hash: string;
+  key?: string;
+  fileExtension?: string;
+  contentType?: string;
 }
 
 export default {
@@ -25,12 +34,20 @@ export default {
       });
     }
 
-    if (url.pathname === "/api/updates" && request.method === "GET") {
+    // One worker serves one app, so the project id in the CLI's URL is accepted
+    // but not used to look anything up.
+    const isUpdates = url.pathname === "/api/updates" || /^\/api\/projects\/[^/]+\/updates$/.test(url.pathname);
+
+    if (isUpdates && request.method === "GET") {
       return handleGetManifest(request, env);
     }
 
-    if (url.pathname === "/api/updates" && request.method === "POST") {
-      return handlePostUpdate(request, env);
+    if (isUpdates && request.method === "POST") {
+      return (await denyUpload(request, env)) ?? handlePostUpdate(request, env);
+    }
+
+    if (url.pathname === "/api/assets/upload" && request.method === "POST") {
+      return (await denyUpload(request, env)) ?? handleUploadAssets(request, env);
     }
 
     if (url.pathname.startsWith("/api/assets/")) {
@@ -40,6 +57,39 @@ export default {
     return new Response("Not Found", { status: 404 });
   }
 };
+
+/** Returns an error response unless the request carries UPLOAD_TOKEN. */
+async function denyUpload(request: Request, env: Env): Promise<Response | null> {
+  if (!env.UPLOAD_TOKEN) {
+    return new Response("Uploads are disabled: UPLOAD_TOKEN is not configured", { status: 503 });
+  }
+  const given = request.headers.get("authorization")?.replace(/^Bearer /, "") || "";
+  // Compare fixed-length hashes so timing reveals nothing about the token.
+  const [a, b] = await Promise.all([sha256(given), sha256(env.UPLOAD_TOKEN)]);
+  return a === b ? null : new Response("Unauthorized", { status: 401 });
+}
+
+async function sha256(data: string | ArrayBuffer): Promise<string> {
+  return sha256Hex(typeof data === "string" ? (new TextEncoder().encode(data).buffer as ArrayBuffer) : data);
+}
+
+async function handleUploadAssets(request: Request, env: Env): Promise<Response> {
+  const files = ((await request.formData()).getAll("assets") as unknown[]).filter(
+    (f): f is File => typeof f === "object" && f !== null && "arrayBuffer" in f
+  );
+  if (files.length === 0) return new Response("No asset files provided", { status: 400 });
+
+  const hashes: string[] = [];
+  for (const file of files) {
+    const data = await file.arrayBuffer();
+    const hash = await sha256(data);
+    await env.BUCKET.put(`assets/${hash}`, data, {
+      httpMetadata: { contentType: file.type || "application/octet-stream" }
+    });
+    hashes.push(hash);
+  }
+  return Response.json({ uploaded: hashes.length, hashes });
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 2 & 3: Client Handshake + Manifest Response
@@ -75,16 +125,19 @@ async function handleGetManifest(request: Request, env: Env): Promise<Response> 
     runtime: string;
     rollout: number;
     active_release_id: string;
+    /** Missing on databases created before pins existed: treated as not pinned. */
+    pinned?: number;
     target_platform: string;
     status: string;
   }>();
 
-  // Progressive rollout check — use IP hash for deterministic bucketing
+  // Progressive rollout check — the same device always lands in the same bucket
   if (channelRow && channelRow.rollout < 100) {
-    const ip = request.headers.get("cf-connecting-ip") || "0.0.0.0";
-    const bucket = djb2Bucket(ip);
+    // Stable per install; an IP address changes when a phone leaves Wi-Fi.
+    const device = request.headers.get("eas-client-id") || request.headers.get("cf-connecting-ip") || "0.0.0.0";
+    const bucket = djb2Bucket(device);
     if (bucket >= channelRow.rollout) {
-      return new Response("No update available (rollout excluded)", { status: 204 });
+      return new Response(null, { status: 204 });
     }
   }
 
@@ -98,7 +151,7 @@ async function handleGetManifest(request: Request, env: Env): Promise<Response> 
     metadata: string;
   } | null = null;
 
-  if (channelRow?.active_release_id) {
+  if (channelRow?.pinned && channelRow.active_release_id) {
     // Channel pinned to a specific release
     update = await env.DB.prepare(
       "SELECT * FROM updates WHERE id = ?"
@@ -117,7 +170,7 @@ async function handleGetManifest(request: Request, env: Env): Promise<Response> 
   }
 
   if (!update) {
-    return new Response("No update available", { status: 204 });
+    return new Response(null, { status: 204 });
   }
 
   // ── 3. Runtime version guard ──────────────────────────────────────────────
@@ -125,22 +178,28 @@ async function handleGetManifest(request: Request, env: Env): Promise<Response> 
   // manifest must EXACTLY match the one the client sent. If it doesn't, the
   // SDK will discard the update silently (or throw in strict mode).
   if (update.runtime_version !== runtimeVersion) {
-    return new Response(
-      `Runtime version mismatch: client=${runtimeVersion}, update=${update.runtime_version}`,
-      { status: 204 }
-    );
+    return new Response(null, { status: 204 });
   }
 
   // ── 4. Build the manifest ─────────────────────────────────────────────────
   const origin = new URL(request.url).origin;
+  const metadata = JSON.parse(update.metadata || "{}");
+  const assets = (Array.isArray(metadata.assets) ? metadata.assets : []).map((a: AssetEntry) => ({
+    hash:          a.hash,
+    key:           a.key || a.hash,
+    fileExtension: a.fileExtension || "",
+    contentType:   a.contentType || "application/octet-stream",
+    url:           `${origin}/api/assets/${a.hash}${a.fileExtension || ""}`
+  }));
   const manifest = generateExpoManifest({
     updateId:       update.id,
     createdAt:      update.created_at,
     runtimeVersion: update.runtime_version,
     bundleUrl:      `${origin}/api/assets/${update.bundle_hash}`,
     bundleHash:     update.bundle_hash,
-    assets:         [],
-    metadata:       JSON.parse(update.metadata || "{}")
+    assets,
+    metadata:       { deployedBy: metadata.deployedBy || "CLI", platform: update.platform },
+    extra:          metadata.extra || {}
   });
 
   // ── 5. Sign the manifest ──────────────────────────────────────────────────
@@ -221,10 +280,12 @@ async function handlePostUpdate(request: Request, env: Env): Promise<Response> {
       platform?:      string;
       bundleHash:     string;
       timestamp:      number;
-      assetCount?:    number;
+      assets?:        AssetEntry[];
+      extra?:         Record<string, unknown>;
     };
 
-    if (typeof payload.runtimeVersion !== "string" || !/^[a-zA-Z0-9._-]{1,32}$/.test(payload.runtimeVersion)) {
+    const runtimes = String(payload.runtimeVersion || "").split(",").map((v) => v.trim()).filter(Boolean);
+    if (runtimes.length === 0 || runtimes.some((v) => !/^[a-zA-Z0-9._-]{1,32}$/.test(v))) {
       return new Response("Invalid runtimeVersion. Please upgrade your CLI to the latest version of @renbostudios/edge-ota.", { status: 400 });
     }
     if (typeof payload.channel !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(payload.channel)) {
@@ -249,6 +310,16 @@ async function handlePostUpdate(request: Request, env: Env): Promise<Response> {
       return new Response("Bundle hash mismatch: file content does not match the signed payload", { status: 400 });
     }
 
+    // Refuse a release that would point devices at files that do not exist.
+    const assets = (Array.isArray(payload.assets) ? payload.assets : []).filter(
+      (a) => a && typeof a.hash === "string" && /^[a-f0-9]{64}$/i.test(a.hash)
+    );
+    const stored = await Promise.all(assets.map((a) => env.BUCKET.head(`assets/${a.hash.toLowerCase()}`)));
+    const missing = stored.filter((object) => !object).length;
+    if (missing > 0) {
+      return new Response(`${missing} asset file(s) were not uploaded. Run the push again.`, { status: 409 });
+    }
+
     // ── Store bundle in R2 (content-addressed) ─────────────────────────────
     const r2Key = `assets/${bundleHash}`;
 
@@ -257,7 +328,7 @@ async function handlePostUpdate(request: Request, env: Env): Promise<Response> {
     if (!existing) {
       await env.BUCKET.put(r2Key, bundleArrayBuffer, {
         httpMetadata: {
-          contentType:  "application/zip",
+          contentType:  "application/javascript",
           cacheControl: "public, max-age=31536000, immutable"
         },
         customMetadata: {
@@ -269,54 +340,44 @@ async function handlePostUpdate(request: Request, env: Env): Promise<Response> {
       });
     }
 
-    // ── Insert update record into D1 ───────────────────────────────────────
-    const updateId  = crypto.randomUUID();
+    // ── Insert one update per runtime into D1 ──────────────────────────────
     const createdAt = new Date().toISOString();
+    const updateIds: string[] = [];
 
-    await env.DB.prepare(
-      "INSERT INTO updates (id, created_at, runtime_version, channel, bundle_hash, platform, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).bind(
-      updateId,
-      createdAt,
-      payload.runtimeVersion,
-      payload.channel,
-      bundleHash,
-      updatePlatform,
-      JSON.stringify({
-        deployedBy: "CLI",
-        platform:   updatePlatform,
-        assetCount: payload.assetCount ?? 0,
-        uploadedAt: createdAt
-      })
-    ).run();
+    for (const runtime of runtimes) {
+      const updateId = crypto.randomUUID();
+      updateIds.push(updateId);
 
-    // ── Auto-create / update channel record ────────────────────────────────
-    const channelRow = await env.DB.prepare(
-      "SELECT id FROM channels WHERE id = ?"
-    ).bind(payload.channel).first();
+      await env.DB.prepare(
+        "INSERT INTO updates (id, created_at, runtime_version, channel, bundle_hash, platform, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(
+        updateId, createdAt, runtime, payload.channel, bundleHash, updatePlatform,
+        JSON.stringify({
+          deployedBy: "CLI",
+          platform:   updatePlatform,
+          assets,
+          assetCount: assets.length,
+          uploadedAt: createdAt,
+          extra:      payload.extra || {}
+        })
+      ).run();
 
-    if (!channelRow) {
+      // ── Create the channel on first use; never touch a pin ──────────────────────────────
       const envLabel =
         payload.channel === "production" ? "Production" :
         payload.channel === "staging"    ? "Staging" :
         "Development";
-
       await env.DB.prepare(
-        "INSERT INTO channels (id, env, status, rollout, runtime, active_release_id, target_platform, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-      ).bind(
-        payload.channel, envLabel, "Active", 100,
-        payload.runtimeVersion, updateId, updatePlatform, createdAt
-      ).run();
-    } else {
-      await env.DB.prepare(
-        "UPDATE channels SET active_release_id = ?, runtime = ? WHERE id = ?"
-      ).bind(updateId, payload.runtimeVersion, payload.channel).run();
+        `INSERT INTO channels (id, env, status, rollout, runtime, active_release_id, target_platform, created_at)
+         VALUES (?, ?, 'Active', 100, ?, NULL, 'all', ?)
+         ON CONFLICT (id) DO UPDATE SET runtime = excluded.runtime`
+      ).bind(payload.channel, envLabel, runtime, createdAt).run();
     }
 
-    return new Response(
-      JSON.stringify({ updateId, channel: payload.channel, runtimeVersion: payload.runtimeVersion, bundleHash, createdAt }),
-      { status: 200, headers: { "content-type": "application/json" } }
-    );
+    return Response.json({
+      updateId: updateIds[0], updateIds, channel: payload.channel,
+      runtimeVersion: runtimes[0], runtimeVersions: runtimes, bundleHash, createdAt
+    });
   } catch (error) {
     console.error("[Worker] Upload error:", error);
     return new Response("Internal Server Error", { status: 500 });
@@ -328,7 +389,8 @@ async function handlePostUpdate(request: Request, env: Env): Promise<Response> {
 // ─────────────────────────────────────────────────────────────────────────────
 async function handleGetAsset(request: Request, env: Env): Promise<Response> {
   const url  = new URL(request.url);
-  const hash = url.pathname.split("/").pop();
+  // Expo asks for assets with their extension, e.g. /api/assets/<hash>.png
+  const hash = url.pathname.split("/").pop()?.split(".")[0].toLowerCase();
 
   if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) {
     return new Response("Invalid asset hash", { status: 400 });
@@ -344,6 +406,9 @@ async function handleGetAsset(request: Request, env: Env): Promise<Response> {
   headers.set("etag",          object.httpEtag);
   headers.set("cache-control", "public, max-age=31536000, immutable");
   headers.set("access-control-allow-origin", "*");
+  // An uploaded SVG or HTML file must never run as a page on this origin.
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("content-security-policy", "default-src 'none'; sandbox");
 
   return new Response(object.body, { headers });
 }

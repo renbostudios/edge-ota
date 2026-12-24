@@ -26,7 +26,10 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const UPLOADS_DIR = path.resolve(__dirname, "../uploads");
+// Set DATA_DIR to keep the database and files elsewhere. Our own deployment mounts the default paths.
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, ".."));
+const SQLITE_PATH = path.join(DATA_DIR, "updates.db");
+const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
@@ -50,21 +53,40 @@ if (isPostgres) {
     ssl: DATABASE_URL.includes("sslmode=require") ? { rejectUnauthorized: false } : false
   });
 
-  try {
-    // Test connection on startup
-    const client = await pool.connect();
-    client.release();
+  // An idle connection dropped by the database emits "error" on the pool.
+  // Without a listener Node treats it as fatal and kills the process.
+  pool.on("error", (err) => console.error(`[Database] Idle Postgres connection error: ${err.message}`));
+
+  let connectError: any = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const client = await pool.connect();
+      client.release();
+      connectError = null;
+      break;
+    } catch (err: any) {
+      connectError = err;
+      console.warn(`[Database] Postgres connection attempt ${attempt}/5 failed: ${err.message}`);
+      if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+
+  if (!connectError) {
     pgPool = pool;
-  } catch (err: any) {
-    console.warn(`[Database] Postgres connection failed: ${err.message}`);
+  } else if (process.env.NODE_ENV === "production" && process.env.ALLOW_SQLITE_FALLBACK !== "1") {
+    // Silently serving a different, mostly empty database looks like data loss
+    // to customers. Exit instead; the container restarts and tries again.
+    console.error("[Database] Postgres is configured but unreachable. Refusing to start on local SQLite.");
+    process.exit(1);
+  } else {
     console.warn(`[Database] Falling back to local SQLite database (updates.db)`);
     await pool.end().catch(() => {});
-    sqliteDb = new Database(path.resolve(__dirname, "../updates.db"));
+    sqliteDb = new Database(SQLITE_PATH);
     usePostgres = false;
   }
 } else {
   console.log(`[Database] Connecting to local SQLite database (updates.db)`);
-  sqliteDb = new Database(path.resolve(__dirname, "../updates.db"));
+  sqliteDb = new Database(SQLITE_PATH);
 }
 
 async function queryOne(sql: string, params: any[] = []): Promise<any> {
@@ -230,10 +252,29 @@ try {
   await runCommand("ALTER TABLE users ADD COLUMN mfa_last_used_step INTEGER");
 } catch (e) {}
 
+try {
+  await runCommand("ALTER TABLE sync_logs ADD COLUMN client_id TEXT");
+} catch (e) {}
+try {
+  await runCommand("ALTER TABLE channels ADD COLUMN pinned INTEGER DEFAULT 0");
+} catch (e) {}
+
 await execBatch(`
+  CREATE TABLE IF NOT EXISTS sync_daily (
+    project_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    runtime_version TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    status TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, day, channel, runtime_version, platform, status)
+  );
+
   CREATE TABLE IF NOT EXISTS otps (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'verify',
     code TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
@@ -251,6 +292,10 @@ await execBatch(`
     accepted_at TEXT
   );
 `);
+
+try {
+  await runCommand("ALTER TABLE otps ADD COLUMN purpose TEXT DEFAULT 'verify'");
+} catch (e) {}
 
 // Safe migration to upgrade SQLite channels table to composite primary key (id, project_id)
 if (!usePostgres) {
@@ -310,6 +355,7 @@ if (!usePostgres) {
 try {
   await execBatch(`
     CREATE INDEX IF NOT EXISTS idx_sync_logs_project_created ON sync_logs (project_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sync_logs_created ON sync_logs (created_at);
     CREATE INDEX IF NOT EXISTS idx_api_keys_secret_hash ON api_keys (secret_hash);
     CREATE INDEX IF NOT EXISTS idx_team_members_project_email ON team_members (project_id, email);
     CREATE INDEX IF NOT EXISTS idx_updates_proj_chan_plat ON updates (project_id, channel, platform, created_at DESC);
@@ -356,20 +402,24 @@ function generateOtp(): string {
   return crypto.randomInt(100000, 999999).toString();
 }
 
-async function storeOtp(email: string, code: string): Promise<void> {
-  // Delete any existing OTPs for this email
-  await runCommand("DELETE FROM otps WHERE email = ?", [email]);
+// A code only works for the flow it was issued for. Otherwise a password-reset
+// code could be redeemed at /verify-otp for a session, skipping the password
+// and the authenticator.
+type OtpPurpose = "verify" | "reset";
+
+async function storeOtp(email: string, code: string, purpose: OtpPurpose): Promise<void> {
+  await runCommand("DELETE FROM otps WHERE email = ? AND purpose = ?", [email, purpose]);
   const otpId = crypto.randomUUID();
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString(); // 10 minutes
   await runCommand(
-    "INSERT INTO otps (id, email, code, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-    [otpId, email, hashPassword(code), expiresAt, now.toISOString()]
+    "INSERT INTO otps (id, email, purpose, code, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    [otpId, email, purpose, hashPassword(code), expiresAt, now.toISOString()]
   );
 }
 
-async function verifyOtp(email: string, code: string): Promise<boolean> {
-  const otp = await queryOne("SELECT * FROM otps WHERE email = ?", [email]);
+async function verifyOtp(email: string, code: string, purpose: OtpPurpose): Promise<boolean> {
+  const otp = await queryOne("SELECT * FROM otps WHERE email = ? AND purpose = ?", [email, purpose]);
   if (!otp) return false;
   const expiresAt = new Date(otp.expires_at).getTime();
   if (Date.now() > expiresAt) {
@@ -435,6 +485,9 @@ setInterval(() => {
   for (const [key, entry] of rateLimitStore) {
     if (now > entry.resetAt) rateLimitStore.delete(key);
   }
+  for (const [key, entry] of uploadedBytes) {
+    if (now > entry.resetAt) uploadedBytes.delete(key);
+  }
 }, 60_000);
 
 function isValidEmail(email: string): boolean {
@@ -457,7 +510,7 @@ let adminUserId = crypto.randomUUID();
 const existingUser = await queryOne("SELECT * FROM users WHERE email = ?", [adminEmail]);
 if (!existingUser) {
   await runCommand("INSERT INTO users (id, email, password_hash, email_verified) VALUES (?, ?, ?, 1)", [adminUserId, adminEmail, adminPasswordHash]);
-  console.log(`[Seed] Created default user: ${adminEmail} / ${adminPassword}`);
+  console.log(`[Seed] Created admin user: ${adminEmail}`);
 } else {
   adminUserId = existingUser.id;
   await runCommand("UPDATE users SET password_hash = ?, email_verified = 1 WHERE email = ?", [adminPasswordHash, adminEmail]);
@@ -518,57 +571,54 @@ if (keysCount === 0) {
   console.log("[Seed] Completed API key seeding.");
 }
 
-// Seed analytics sync logs if empty
-const syncLogsCountRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs");
-const logsCount = syncLogsCountRow ? parseInt(syncLogsCountRow.count) : 0;
-if (logsCount === 0) {
-  console.log("[Seed] Populating historical sync logs for analytics...");
-  const platforms = ["ios", "android"];
-  const channelsList = ["production", "staging", "experimental"];
-  const runtimes = ["3.2.0", "3.1.0", "3.0.0"];
-  
-  for (let i = 0; i < 168; i++) {
-    const date = new Date();
-    date.setDate(date.getDate() - i);
-    const dayOfWeek = date.getDay();
-    const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-    
-    let numSyncs = 0;
-    const random = Math.random();
-    if (isWeekend) {
-      if (random > 0.85) numSyncs = Math.floor(Math.random() * 3) + 1;
-    } else {
-      if (random > 0.4) {
-        numSyncs = Math.floor(Math.random() * 8) + 1;
-        if (random > 0.9) numSyncs += Math.floor(Math.random() * 6);
-      }
-    }
-    
-    for (let s = 0; s < numSyncs; s++) {
-      const logId = crypto.randomUUID();
-      const logDate = new Date(date);
-      logDate.setHours(Math.floor(Math.random() * 24));
-      logDate.setMinutes(Math.floor(Math.random() * 60));
-      logDate.setSeconds(Math.floor(Math.random() * 60));
-      
-      const randomIp = `${Math.floor(Math.random() * 200) + 10}.${Math.floor(Math.random() * 200) + 10}.${Math.floor(Math.random() * 200) + 10}.${Math.floor(Math.random() * 200) + 10}`;
-      const randomStatus = Math.random() > 0.05 ? "Success" : "Bypassed (Mismatch)";
+// ── Sync counters ────────────────────────────────────────────────────────────
+// Raw sync_logs rows hold IP addresses and grow with every device check, so
+// they are kept for 30 days only. Long-term numbers live in sync_daily.
+const SYNC_LOG_RETENTION_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-      await runCommand(
-        "INSERT INTO sync_logs (id, created_at, runtime_version, channel, platform, ip, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        [
-          logId,
-          logDate.toISOString(),
-          runtimes[Math.floor(Math.random() * runtimes.length)],
-          channelsList[Math.floor(Math.random() * channelsList.length)],
-          platforms[Math.floor(Math.random() * platforms.length)],
-          randomIp,
-          randomStatus
-        ]
-      );
-    }
+// One-time backfill. Older servers inserted invented "historical" rows into
+// the default project; those are Success rows with no update_id, so skip them.
+const dailyExists = await queryOne("SELECT 1 AS present FROM sync_daily LIMIT 1");
+if (!dailyExists) {
+  await runCommand(
+    `INSERT INTO sync_daily (project_id, day, channel, runtime_version, platform, status, count)
+     SELECT project_id, SUBSTR(created_at, 1, 10), channel, runtime_version, LOWER(platform),
+            CASE WHEN status LIKE 'Success%' THEN 'Success' ELSE 'Bypassed' END, COUNT(*)
+     FROM sync_logs
+     WHERE project_id IS NOT NULL
+       AND NOT (project_id = ? AND update_id IS NULL AND status LIKE 'Success%')
+     GROUP BY 1, 2, 3, 4, 5, 6`,
+    [defaultProjectId]
+  );
+}
+
+async function recordSync(entry: {
+  projectId: string; runtimeVersion: string; channel: string; platform: string;
+  ip: string; clientId: string | null; status: string; updateId: string | null;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  await runCommand(
+    "INSERT INTO sync_logs (id, project_id, created_at, runtime_version, channel, platform, ip, client_id, status, update_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [crypto.randomUUID(), entry.projectId, now, entry.runtimeVersion, entry.channel, entry.platform, entry.ip, entry.clientId, entry.status, entry.updateId]
+  );
+  await runCommand(
+    `INSERT INTO sync_daily (project_id, day, channel, runtime_version, platform, status, count)
+     VALUES (?, ?, ?, ?, ?, ?, 1)
+     ON CONFLICT (project_id, day, channel, runtime_version, platform, status)
+     DO UPDATE SET count = sync_daily.count + 1`,
+    [entry.projectId, now.slice(0, 10), entry.channel, entry.runtimeVersion, entry.platform.toLowerCase(), entry.status === "Success" ? "Success" : "Bypassed"]
+  );
+}
+
+async function pruneSyncLogs(): Promise<void> {
+  try {
+    await runCommand("DELETE FROM sync_logs WHERE created_at < ?", [
+      new Date(Date.now() - SYNC_LOG_RETENTION_DAYS * DAY_MS).toISOString(),
+    ]);
+  } catch (err: any) {
+    console.error("[GC] Failed to prune sync logs:", err.message);
   }
-  console.log("[Seed] Completed historical sync logs seeding.");
 }
 
 const app = express();
@@ -576,6 +626,22 @@ const app = express();
 // loopback/docker ranges so X-Forwarded-For cannot be spoofed by clients.
 app.set("trust proxy", ["loopback", "linklocal", "uniquelocal"]);
 app.disable("x-powered-by");
+
+// Express 4 ignores rejected promises, and Node exits on an unhandled one. Send
+// every async handler's failure to the error middleware at the end of the file.
+for (const method of ["get", "post", "put", "delete"] as const) {
+  const register = (app[method] as any).bind(app);
+  (app as any)[method] = (route: any, ...handlers: any[]) =>
+    register(
+      route,
+      ...handlers.map((handler) =>
+        typeof handler === "function"
+          ? (req: express.Request, res: express.Response, next: express.NextFunction) =>
+              Promise.resolve(handler(req, res, next)).catch(next)
+          : handler
+      )
+    );
+}
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
@@ -639,6 +705,83 @@ const upload = multer({
   },
 });
 
+// Runs before multer, so a refused upload never reaches the disk.
+const DAILY_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB per account
+const uploadedBytes = new Map<string, { bytes: number; resetAt: number }>();
+
+function guardUpload(bucket: string, maxPerMinute: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const userId = (req as any).user.id as string;
+    if (!checkRateLimit(`${bucket}:${userId}`, maxPerMinute, 60 * 1000)) {
+      res.status(429).send("Too many uploads. Please try again in a minute.");
+      return;
+    }
+
+    const length = Number(req.headers["content-length"]);
+    if (!Number.isFinite(length) || length <= 0) {
+      res.status(411).send("Content-Length is required for uploads");
+      return;
+    }
+
+    const now = Date.now();
+    const usage = uploadedBytes.get(userId);
+    const current = usage && usage.resetAt > now ? usage : { bytes: 0, resetAt: now + DAY_MS };
+    if (current.bytes + length > DAILY_UPLOAD_BYTES) {
+      res.status(429).send("Daily upload limit reached (5 GB)");
+      return;
+    }
+    current.bytes += length;
+    uploadedBytes.set(userId, current);
+    next();
+  };
+}
+
+async function requirePublishAccess(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const requested =
+    req.params.projectId || (req.headers["x-project-id"] as string) || (req.query.projectId as string) || null;
+  const projectId = requested || (await getValidatedProjectId(req));
+  const project = await queryOne("SELECT * FROM projects WHERE id = ?", [projectId]);
+  if (!project) {
+    res.status(404).send("Project not found");
+    return;
+  }
+  if (!(await canWriteProject(req, projectId))) {
+    res.status(403).send("Forbidden: you do not have permission to push updates to this project");
+    return;
+  }
+  (req as any).project = project;
+  next();
+}
+
+/** Deletes whatever multer left behind; files already moved into place are gone. */
+function removeTempUploads(files: Express.Multer.File[]) {
+  for (const file of files) fs.rmSync(file.path, { force: true });
+}
+
+const SHA256_HEX = /^[a-f0-9]{64}$/i;
+
+async function hashFile(filePath: string): Promise<string> {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+/** Moves an upload to its content-addressed path. Refreshes mtime so the file GC sees it as new. */
+function storeUpload(tempPath: string, hash: string) {
+  const target = path.join(UPLOADS_DIR, hash);
+  if (!fs.existsSync(target)) fs.renameSync(tempPath, target);
+  const now = new Date();
+  fs.utimesSync(target, now, now);
+}
+
+function bundleSize(hash: string): number | null {
+  try {
+    return fs.statSync(path.join(UPLOADS_DIR, hash)).size;
+  } catch {
+    return null;
+  }
+}
+
 // Middleware to authenticate sessions
 async function authenticateSession(req: express.Request, res: express.Response, next: express.NextFunction) {
   const authHeader = req.headers["authorization"];
@@ -669,7 +812,8 @@ async function authenticateSession(req: express.Request, res: express.Response, 
       const requestPath = req.path;
       const keyAllowed =
         (req.method === "GET" &&
-          ["/api/projects", "/api/releases", "/api/channels", "/api/auth/me"].includes(requestPath)) ||
+          (["/api/projects", "/api/releases", "/api/channels", "/api/auth/me"].includes(requestPath) ||
+            /^\/api\/releases\/[^/]+$/.test(requestPath))) ||
         (req.method === "POST" &&
           (requestPath === "/api/updates" ||
             requestPath === "/api/assets/upload" ||
@@ -853,6 +997,39 @@ function hashEdgeRecoveryCode(code: string): string {
   return crypto.createHash("sha256").update(code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "")).digest("hex");
 }
 
+/** Returns null when the second factor passes (or is off), else the error to send. */
+async function checkMfa(
+  user: any,
+  totpCode?: unknown,
+  recoveryCode?: unknown
+): Promise<{ status: number; body: Record<string, unknown> } | null> {
+  if (user.mfa_enabled !== 1) return null;
+
+  if (totpCode) {
+    const matchedStep = user.mfa_secret ? verifyEdgeTotp(user.mfa_secret, String(totpCode), user.mfa_last_used_step) : null;
+    if (matchedStep === null) {
+      return { status: 401, body: { error: "Invalid or replayed authenticator code" } };
+    }
+    await runCommand("UPDATE users SET mfa_last_used_step = ? WHERE id = ?", [matchedStep, user.id]);
+    return null;
+  }
+
+  if (recoveryCode) {
+    const hashes: string[] = user.mfa_recovery_codes ? JSON.parse(user.mfa_recovery_codes) : [];
+    const used = hashEdgeRecoveryCode(String(recoveryCode));
+    if (!hashes.includes(used)) {
+      return { status: 401, body: { error: "Invalid recovery code" } };
+    }
+    await runCommand("UPDATE users SET mfa_recovery_codes = ? WHERE id = ?", [
+      JSON.stringify(hashes.filter((h) => h !== used)),
+      user.id,
+    ]);
+    return null;
+  }
+
+  return { status: 403, body: { error: "MFA verification required", mfaRequired: true } };
+}
+
 // Authentication API Endpoints
 app.post("/api/auth/signup", async (req, res) => {
   const { email, password } = req.body;
@@ -902,7 +1079,7 @@ app.post("/api/auth/signup", async (req, res) => {
 
     // Generate and send OTP
     const otpCode = generateOtp();
-    await storeOtp(email, otpCode);
+    await storeOtp(email, otpCode, "verify");
     const sent = await sendOtpEmail(email, otpCode);
 
     if (!sent) {
@@ -960,37 +1137,16 @@ app.post("/api/auth/login", async (req, res) => {
         return;
       }
       const otpCode = generateOtp();
-      await storeOtp(email, otpCode);
+      await storeOtp(email, otpCode, "verify");
       await sendOtpEmail(email, otpCode);
       res.status(403).json({ error: "Email not verified", requiresVerification: true, email, otpSent: true });
       return;
     }
 
-    // Enforce TOTP MFA if enabled on customer account
-    if (user.mfa_enabled === 1) {
-      if (!totpCode && !recoveryCode) {
-        res.status(403).json({ error: "MFA verification required", mfaRequired: true });
-        return;
-      }
-
-      if (totpCode) {
-        const matchedStep = user.mfa_secret ? verifyEdgeTotp(user.mfa_secret, String(totpCode), user.mfa_last_used_step) : null;
-        if (matchedStep === null) {
-          res.status(401).json({ error: "Invalid or replayed authenticator code" });
-          return;
-        }
-        await runCommand("UPDATE users SET mfa_last_used_step = ? WHERE id = ?", [matchedStep, user.id]);
-      } else if (recoveryCode) {
-        const hashes: string[] = user.mfa_recovery_codes ? JSON.parse(user.mfa_recovery_codes) : [];
-        const h = hashEdgeRecoveryCode(String(recoveryCode));
-        const idx = hashes.indexOf(h);
-        if (idx === -1) {
-          res.status(401).json({ error: "Invalid recovery code" });
-          return;
-        }
-        const remaining = [...hashes.slice(0, idx), ...hashes.slice(idx + 1)];
-        await runCommand("UPDATE users SET mfa_recovery_codes = ? WHERE id = ?", [JSON.stringify(remaining), user.id]);
-      }
+    const mfaFailure = await checkMfa(user, totpCode, recoveryCode);
+    if (mfaFailure) {
+      res.status(mfaFailure.status).json(mfaFailure.body);
+      return;
     }
 
     const token = crypto.randomBytes(32).toString("hex");
@@ -1037,19 +1193,15 @@ app.post("/api/auth/verify-otp", async (req, res) => {
   }
 
   try {
-    const valid = await verifyOtp(email, code);
+    // Only accounts that are still unverified may use this route. Verified
+    // accounts must sign in with their password (and authenticator).
+    const user = await queryOne("SELECT * FROM users WHERE email = ?", [email]);
+    const wasUnverified = Boolean(user) && user.email_verified !== 1;
+    const valid = wasUnverified && (await verifyOtp(email, code, "verify"));
     if (!valid) {
       res.status(400).send("Invalid or expired verification code");
       return;
     }
-
-    const user = await queryOne("SELECT * FROM users WHERE email = ?", [email]);
-    if (!user) {
-      res.status(404).send("User not found");
-      return;
-    }
-
-    const wasUnverified = user.email_verified === 0;
 
     // Mark email as verified
     await runCommand("UPDATE users SET email_verified = 1 WHERE email = ?", [email]);
@@ -1098,7 +1250,7 @@ app.post("/api/auth/resend-otp", async (req, res) => {
     }
 
     const otpCode = generateOtp();
-    await storeOtp(email, otpCode);
+    await storeOtp(email, otpCode, "verify");
     const sent = await sendOtpEmail(email, otpCode);
 
     if (!sent) {
@@ -1130,7 +1282,7 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     // Always return 200 to prevent account enumeration, but only send OTP if account exists
     if (user) {
       const otpCode = generateOtp();
-      await storeOtp(email, otpCode);
+      await storeOtp(email, otpCode, "reset");
       await sendPasswordResetOtpEmail(email, otpCode);
     }
     res.json({ message: "If an account exists with this email, a 6-digit recovery code has been dispatched." });
@@ -1167,7 +1319,7 @@ app.post("/api/auth/reset-password", async (req, res) => {
   }
 
   try {
-    const valid = await verifyOtp(email, code);
+    const valid = await verifyOtp(email, code, "reset");
     if (!valid) {
       res.status(400).send("Invalid or expired recovery code");
       return;
@@ -1235,7 +1387,7 @@ app.post("/api/auth/mfa/setup", authenticateSession, async (req, res) => {
       userId,
     ]);
 
-    const otpauthUri = `otpauth://totp/${encodeURIComponent(`Edge-OTA:${user.email}`)}?secret=${secret}&issuer=Edge-OTA&algorithm=SHA1&digits=6&period=30`;
+    const otpauthUri = `otpauth://totp/${encodeURIComponent(`EdgeOTA:${user.email}`)}?secret=${secret}&issuer=EdgeOTA&algorithm=SHA1&digits=6&period=30`;
     res.json({ secret, otpauthUri, recoveryCodes });
   } catch (err) {
     res.status(500).json({ error: "Internal Server Error" });
@@ -1323,16 +1475,16 @@ app.get("/api/billing/status", authenticateSession, async (req, res) => {
     let plan = project.plan || "free";
     let isTrial = false;
     let daysRemaining = 0;
-    let trialEndsAt = project.trial_ends_at || null;
+    const trialEndsAt = project.trial_ends_at || null;
 
     if (plan === "pro" && trialEndsAt) {
       const endsTime = new Date(trialEndsAt).getTime();
       const now = Date.now();
       if (endsTime < now) {
         // Expired trial, revert to free
+        // trial_ends_at stays: it records that this project has used its trial.
         plan = "free";
-        trialEndsAt = null;
-        await runCommand("UPDATE projects SET plan = 'free', trial_ends_at = NULL WHERE id = ?", [projectId]);
+        await runCommand("UPDATE projects SET plan = 'free' WHERE id = ?", [projectId]);
         getProjectRecipients(projectId).then(({ ownerEmail, projectName, teamCc }) => {
           if (ownerEmail) {
             sendProTrialExpiredEmail(ownerEmail, projectName, teamCc).catch(err => console.error("[Email] Trial expired email failed:", err));
@@ -1349,7 +1501,8 @@ app.get("/api/billing/status", authenticateSession, async (req, res) => {
       isTrial,
       daysRemaining,
       trialEndsAt,
-      mauLimit: plan === "pro" ? 250000 : 20000,
+      trialUsed: Boolean(trialEndsAt),
+      mauLimit: plan === "pro" ? 250000 : 10000,
       bandwidthLimit: plan === "pro" ? 10000 : 200
     });
   } catch (err) {
@@ -1360,13 +1513,18 @@ app.get("/api/billing/status", authenticateSession, async (req, res) => {
 app.post("/api/billing/upgrade", authenticateSession, async (req, res) => {
   try {
     const projectId = await getValidatedProjectId(req);
-    const project = await queryOne("SELECT id, name, user_id FROM projects WHERE id = ?", [projectId]);
+    const project = await queryOne("SELECT id, name, user_id, plan, trial_ends_at FROM projects WHERE id = ?", [projectId]);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
       return;
     }
     if (project.user_id !== (req as any).user.id) {
       res.status(403).json({ error: "Only the project owner can change the plan" });
+      return;
+    }
+
+    if (project.plan === "pro" || project.trial_ends_at) {
+      res.status(409).json({ error: project.plan === "pro" ? "This project is already on Pro" : "This project has already used its 30-day Pro trial" });
       return;
     }
 
@@ -1467,43 +1625,78 @@ app.put("/api/projects/:id", authenticateSession, async (req, res) => {
 });
 
 // Releases API Endpoints
+function parseMetadata(raw: unknown): any {
+  if (raw && typeof raw === "object") return raw;
+  try {
+    return JSON.parse(String(raw || "{}")) || {};
+  } catch {
+    return {};
+  }
+}
+
+/** Ids of the releases devices currently receive: newest per target, or the pin. */
+function findActiveReleases(rows: any[], channels: any[]): Set<string> {
+  const target = (r: any) => `${r.channel}|${r.runtime_version}|${r.platform || "all"}`;
+  const active = new Map<string, string>();
+  for (const row of rows) {
+    if (!active.has(target(row))) active.set(target(row), row.id); // rows are newest first
+  }
+  for (const channel of channels) {
+    const pinned = channel.pinned === 1 && rows.find((r) => r.id === channel.active_release_id);
+    if (pinned) active.set(target(pinned), pinned.id);
+  }
+  return new Set(active.values());
+}
+
+function toReleaseSummary(row: any, activeIds: Set<string>) {
+  const metadata = parseMetadata(row.metadata);
+  return {
+    id: row.id,
+    runtime: row.runtime_version,
+    platform: row.platform || "all",
+    sizeBytes: bundleSize(row.bundle_hash),
+    created_at: row.created_at,
+    channel: row.channel,
+    publisher: metadata.deployedBy || "CLI",
+    rolledBackFrom: metadata.rolledBackFrom || null,
+    status: activeIds.has(row.id) ? "Active" : "Inactive",
+  };
+}
+
 app.get("/api/releases", authenticateSession, async (req, res) => {
   const projectId = await getValidatedProjectId(req);
-  try {
-    const rows = await queryAll("SELECT * FROM updates WHERE project_id = ? ORDER BY created_at DESC", [projectId]);
-    
-    const releases = await Promise.all(rows.map(async (row) => {
-      const latestActive = await queryOne(
-        "SELECT id FROM updates WHERE runtime_version = ? AND channel = ? AND project_id = ? ORDER BY created_at DESC LIMIT 1",
-        [row.runtime_version, row.channel, projectId]
-      );
-      
-      const isActive = latestActive && latestActive.id === row.id;
- 
-      let metadataInfo = { deployedBy: "CLI" };
-      try {
-        metadataInfo = JSON.parse(row.metadata);
-      } catch (e) {}
- 
-      return {
-        id: row.id,
-        runtime: row.runtime_version,
-        size: "3.42 MB",
-        env: row.channel === "production" ? "Production" : row.channel === "staging" ? "Staging" : "Development",
-        published: new Date(row.created_at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" }),
-        channel: row.channel,
-        publisher: (metadataInfo as any).deployedBy || "Developer",
-        egress: "0 GB",
-        status: isActive ? "Active" : "Inactive"
-      };
-    }));
- 
-    res.json(releases);
-  } catch (err) {
-    res.status(500).send("Internal Server Error");
-  }
+  const [rows, channels] = await Promise.all([
+    queryAll("SELECT * FROM updates WHERE project_id = ? ORDER BY created_at DESC", [projectId]),
+    queryAll("SELECT id, pinned, active_release_id FROM channels WHERE project_id = ?", [projectId]),
+  ]);
+  const activeIds = findActiveReleases(rows, channels);
+  res.json(rows.map((row) => toReleaseSummary(row, activeIds)));
 });
- 
+
+app.get("/api/releases/:id", authenticateSession, async (req, res) => {
+  const projectId = await getValidatedProjectId(req);
+  const [rows, channels] = await Promise.all([
+    queryAll("SELECT * FROM updates WHERE project_id = ? ORDER BY created_at DESC", [projectId]),
+    queryAll("SELECT id, pinned, active_release_id FROM channels WHERE project_id = ?", [projectId]),
+  ]);
+  const row = rows.find((r) => r.id === req.params.id);
+  if (!row) {
+    res.status(404).send("Release not found");
+    return;
+  }
+  const assets = parseMetadata(row.metadata).assets;
+  res.json({
+    ...toReleaseSummary(row, findActiveReleases(rows, channels)),
+    bundleHash: row.bundle_hash,
+    assets: (Array.isArray(assets) ? assets : []).map((a: any) => ({
+      hash: a.hash,
+      fileExtension: a.fileExtension || "",
+      contentType: a.contentType || "application/octet-stream",
+      sizeBytes: bundleSize(a.hash),
+    })),
+  });
+});
+
 app.post("/api/releases/:id/rollback", authenticateSession, async (req, res) => {
   const { id } = req.params;
   const projectId = await getValidatedProjectId(req);
@@ -1544,10 +1737,20 @@ app.post("/api/releases/:id/rollback", authenticateSession, async (req, res) => 
       ]
     );
 
-    await runCommand(
-      "UPDATE channels SET active_release_id = ? WHERE id = ? AND project_id = ?",
-      [nextId, target.channel, projectId]
+    // A pin for another runtime or platform stays. A pin for this one moves to
+    // the new release, or the rollback would never reach a device.
+    const pin = await queryOne(
+      "SELECT u.runtime_version, u.platform FROM channels c JOIN updates u ON u.id = c.active_release_id AND u.project_id = c.project_id WHERE c.id = ? AND c.project_id = ? AND c.pinned = 1",
+      [target.channel, projectId]
     );
+    const platforms = [pin?.platform || "all", target.platform || "all"];
+    const sameTarget = pin?.runtime_version === target.runtime_version && (platforms.includes("all") || platforms[0] === platforms[1]);
+    if (!pin || sameTarget) {
+      await runCommand(
+        "UPDATE channels SET active_release_id = ? WHERE id = ? AND project_id = ?",
+        [nextId, target.channel, projectId]
+      );
+    }
 
     getProjectRecipients(projectId).then(({ ownerEmail, projectName, teamCc }) => {
       if (ownerEmail) {
@@ -1571,73 +1774,40 @@ app.post("/api/releases/:id/rollback", authenticateSession, async (req, res) => 
  
 app.get("/api/analytics/dashboard", authenticateSession, async (req, res) => {
   const projectId = await getValidatedProjectId(req);
-  try {
-    const totalSyncsRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE project_id = ?", [projectId]);
-    const updatesServed = totalSyncsRow ? parseInt(totalSyncsRow.count) : 0;
-    
-    const activeUpdates = await queryAll("SELECT DISTINCT runtime_version, channel FROM updates WHERE project_id = ?", [projectId]);
-    const activeRollouts = activeUpdates.length;
-    
-    const egressSavedGb = ((updatesServed * 3.42) / 1024).toFixed(1);
-    
-    const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - 168);
-    const logs = await queryAll(
-      "SELECT created_at FROM sync_logs WHERE project_id = ? AND created_at >= ? ORDER BY created_at ASC",
-      [projectId, cutoffDate.toISOString()]
-    );
-    
-    res.json({
-      updatesServed,
-      activeRollouts,
-      egressSavedGb,
-      syncLogs: logs.map(l => l.created_at)
-    });
-  } catch (err) {
-    res.status(500).send("Internal Server Error");
-  }
+  const since = new Date(Date.now() - 167 * DAY_MS).toISOString().slice(0, 10);
+  const [total, days] = await Promise.all([
+    queryOne("SELECT SUM(count) as count FROM sync_daily WHERE project_id = ?", [projectId]),
+    queryAll("SELECT day, SUM(count) as count FROM sync_daily WHERE project_id = ? AND day >= ? GROUP BY day ORDER BY day", [projectId, since]),
+  ]);
+  res.json({
+    updateChecks: Number(total?.count || 0),
+    dailyChecks: days.map((d) => ({ day: d.day, count: Number(d.count) })),
+  });
 });
 
 // Channels API Endpoints
 app.get("/api/channels", authenticateSession, async (req, res) => {
   const projectId = await getValidatedProjectId(req);
-  try {
-    const channels = await queryAll("SELECT * FROM channels WHERE project_id = ? ORDER BY id ASC", [projectId]);
-    const result = await Promise.all(channels.map(async (c) => {
-      // Count syncs to compute egress usage
-      const syncsCountRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE channel = ? AND project_id = ?", [c.id, projectId]);
-      const syncsCount = syncsCountRow ? parseInt(syncsCountRow.count) : 0;
-      const bandwidthGb = ((syncsCount * 3.42) / 1024);
-      const bandwidthStr = bandwidthGb >= 1.0 ? `${bandwidthGb.toFixed(1)} GB` : `${(bandwidthGb * 1024).toFixed(0)} MB`;
-      
-      // Find active release ID
-      let activeRelease = c.active_release_id;
-      if (!activeRelease) {
-        const latestUpdate = await queryOne("SELECT id FROM updates WHERE channel = ? AND project_id = ? ORDER BY created_at DESC LIMIT 1", [c.id, projectId]);
-        activeRelease = latestUpdate ? latestUpdate.id : "None";
-      }
-
-      // Runtime constraint
-      let runtime = c.runtime;
-      if (!runtime) {
-        const latestUpdate = await queryOne("SELECT runtime_version FROM updates WHERE channel = ? AND project_id = ? ORDER BY created_at DESC LIMIT 1", [c.id, projectId]);
-        runtime = latestUpdate ? latestUpdate.runtime_version : "3.2.0";
-      }
-
+  const [channels, latest, checks] = await Promise.all([
+    queryAll("SELECT * FROM channels WHERE project_id = ? ORDER BY id ASC", [projectId]),
+    queryAll("SELECT id, channel, runtime_version FROM updates WHERE project_id = ? ORDER BY created_at DESC", [projectId]),
+    queryAll("SELECT channel, SUM(count) as count FROM sync_daily WHERE project_id = ? GROUP BY channel", [projectId]),
+  ]);
+  res.json(
+    channels.map((c) => {
+      const newest = latest.find((u) => u.channel === c.id);
       return {
         id: c.id,
         env: c.env,
         rollout: c.rollout,
         status: c.status,
-        activeRelease,
-        runtime,
-        bandwidth: bandwidthStr
+        pinned: c.pinned === 1,
+        activeRelease: c.active_release_id || newest?.id || null,
+        runtime: c.runtime || newest?.runtime_version || null,
+        updateChecks: Number(checks.find((row) => row.channel === c.id)?.count || 0),
       };
-    }));
-    res.json(result);
-  } catch (err) {
-    res.status(500).send("Internal Server Error");
-  }
+    })
+  );
 });
 
 app.post("/api/channels", authenticateSession, async (req, res) => {
@@ -1687,7 +1857,7 @@ app.get("/api/channels/:id", authenticateSession, async (req, res) => {
       res.status(404).send("Channel not found");
       return;
     }
-    res.json(channel);
+    res.json({ ...channel, pinned: channel.pinned === 1 });
   } catch (err) {
     res.status(500).send("Internal Server Error");
   }
@@ -1731,11 +1901,13 @@ app.put("/api/channels/:id", authenticateSession, async (req, res) => {
     }
 
     await runCommand(
-      "UPDATE channels SET rollout = ?, runtime = ?, active_release_id = ?, target_platform = ?, status = ?, env = ? WHERE id = ? AND project_id = ?",
+      "UPDATE channels SET rollout = ?, runtime = ?, active_release_id = ?, pinned = ?, target_platform = ?, status = ?, env = ? WHERE id = ? AND project_id = ?",
       [
         rolloutNum,
         runtime !== undefined ? String(runtime).slice(0, 64) : "",
-        active_release_id !== undefined ? active_release_id : "",
+        active_release_id || "",
+        // Choosing a release pins the channel; clearing it follows the latest push.
+        active_release_id ? 1 : 0,
         platformValue,
         status !== undefined ? String(status).slice(0, 32) : "Active",
         env !== undefined ? String(env).slice(0, 64) : "Production",
@@ -1760,70 +1932,34 @@ app.get("/api/devices", authenticateSession, async (req, res) => {
       [projectId]
     );
 
-    const formattedLogs = logs.map(log => {
-      // format date nicely
-      let timeStr = new Date(log.created_at).toLocaleTimeString("en-US", { hour: "numeric", minute: "numeric" });
-      const diffMs = Date.now() - new Date(log.created_at).getTime();
-      const diffMins = Math.floor(diffMs / 60000);
-      if (diffMins < 60) {
-        timeStr = diffMins <= 0 ? "Just now" : `${diffMins} min${diffMins > 1 ? "s" : ""} ago`;
-      } else {
-        const diffHours = Math.floor(diffMins / 60);
-        if (diffHours < 24) {
-          timeStr = `${diffHours} hour${diffHours > 1 ? "s" : ""} ago`;
-        } else {
-          timeStr = new Date(log.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
-        }
-      }
+    const formattedLogs = logs.map(log => ({
+      ip: log.ip || "",
+      platform: log.platform === "ios" ? "iOS" : log.platform === "android" ? "Android" : log.platform,
+      runtime: log.runtime_version,
+      channel: log.channel,
+      updateId: log.update_id || null,
+      status: log.status && log.status.startsWith("Success") ? "Success" : log.status || "Bypassed",
+      created_at: log.created_at,
+    }));
 
-      return {
-        ip: log.ip || "127.0.0.1",
-        platform: log.platform === "ios" ? "iOS" : log.platform === "android" ? "Android" : log.platform,
-        runtime: log.runtime_version,
-        channel: log.channel,
-        version: log.update_id ? log.update_id.substring(0, 8) : "None",
-        status: log.status && log.status.startsWith("Success") ? "Success" : log.status || "Bypassed",
-        time: timeStr
-      };
-    });
-
-    // Platform distribution counts
-    const iosCountRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE LOWER(platform) = 'ios' AND project_id = ?", [projectId]);
-    const androidCountRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE LOWER(platform) = 'android' AND project_id = ?", [projectId]);
-    const platforms = {
-      ios: iosCountRow ? parseInt(iosCountRow.count) : 0,
-      android: androidCountRow ? parseInt(androidCountRow.count) : 0
-    };
-
-    // Runtime versions statistics
-    const runtimesRows = await queryAll(
-      "SELECT runtime_version, COUNT(*) as count FROM sync_logs WHERE project_id = ? GROUP BY runtime_version ORDER BY count DESC",
+    const groups = (await queryAll(
+      "SELECT platform, runtime_version, status, SUM(count) as count FROM sync_daily WHERE project_id = ? GROUP BY platform, runtime_version, status",
       [projectId]
-    );
-    const totalRuntimesCountRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE project_id = ?", [projectId]);
-    const totalRuntimesCount = totalRuntimesCountRow ? parseInt(totalRuntimesCountRow.count) : 0;
+    )).map((row) => ({ ...row, count: Number(row.count) }));
+    const sum = (match: (row: any) => boolean) => groups.filter(match).reduce((acc, row) => acc + row.count, 0);
+    const total = sum(() => true);
 
-    const runtimes = runtimesRows.map(row => {
-      const count = parseInt(row.count);
-      const percent = totalRuntimesCount > 0 ? Math.round((count / totalRuntimesCount) * 100) : 0;
-      const sdkName = row.runtime_version.startsWith("3.") ? ` (SDK 51)` : row.runtime_version.startsWith("2.") ? ` (SDK 50)` : ` (SDK 49)`;
-      return {
-        version: `${row.runtime_version}${sdkName}`,
-        count,
-        percent
-      };
-    });
-
-    // OTA sync health (success rate)
-    const totalSyncs = totalRuntimesCount;
-    const successSyncsRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE status = 'Success' AND project_id = ?", [projectId]);
-    const successSyncs = successSyncsRow ? parseInt(successSyncsRow.count) : 0;
-    const healthRate = totalSyncs > 0 ? ((successSyncs / totalSyncs) * 100).toFixed(2) + "%" : "100.00%";
+    const versions = Array.from(new Set(groups.map((row) => row.runtime_version)));
+    const runtimes = versions
+      .map((version) => ({ version, count: sum((row) => row.runtime_version === version) }))
+      .sort((a, b) => b.count - a.count)
+      .map((row) => ({ ...row, percent: Math.round((row.count / total) * 100) }));
 
     res.json({
-      platforms,
+      platforms: { ios: sum((row) => row.platform === "ios"), android: sum((row) => row.platform === "android") },
       runtimes,
-      healthRate,
+      totalChecks: total,
+      servedChecks: sum((row) => row.status === "Success"),
       clientLog: formattedLogs
     });
   } catch (err) {
@@ -2054,7 +2190,7 @@ app.get("/api/team/invite-info", async (req, res) => {
       email: invite.email,
       role: invite.role,
       projectId: invite.project_id,
-      projectName: project?.name || "Edge-OTA Project",
+      projectName: project?.name || "EdgeOTA Project",
       inviterEmail: inviter?.email || "Project Owner",
       existingAccount: Boolean(existingUser),
       invitedAt: invite.invited_at,
@@ -2065,9 +2201,15 @@ app.get("/api/team/invite-info", async (req, res) => {
 });
 
 app.post("/api/team/accept-invite", async (req, res) => {
-  const { token, email, password } = req.body;
+  const { token, email, password, totpCode, recoveryCode } = req.body;
   if (!token || !email || !password) {
     res.status(400).send("Token, email, and password are required");
+    return;
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  if (!checkRateLimit(`accept-invite:${ip}`, 10, 10 * 60 * 1000) || !checkRateLimit(`login:${email}`, 5, 10 * 60 * 1000)) {
+    res.status(429).send("Too many attempts. Please try again later.");
     return;
   }
 
@@ -2117,6 +2259,11 @@ app.post("/api/team/accept-invite", async (req, res) => {
       // Verify password
       if (!verifyPassword(password, user.password_hash)) {
         res.status(401).send("Invalid password for existing account");
+        return;
+      }
+      const mfaFailure = await checkMfa(user, totpCode, recoveryCode);
+      if (mfaFailure) {
+        res.status(mfaFailure.status).json(mfaFailure.body);
         return;
       }
       if (typeof user.password_hash === "string" && user.password_hash.length === 64 && !user.password_hash.includes(":")) {
@@ -2248,47 +2395,26 @@ app.delete("/api/team/members/:id", authenticateSession, async (req, res) => {
   }
 });
 
-// Infrastructure & Analytics API Endpoint
+// Analytics API Endpoint
 app.get("/api/analytics", authenticateSession, async (req, res) => {
-  try {
-    const projectId = await getValidatedProjectId(req);
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    const mauRow = await queryOne("SELECT COUNT(DISTINCT ip) as count FROM sync_logs WHERE project_id = ? AND created_at >= ?", [projectId, thirtyDaysAgo.toISOString()]);
-    const mauCount = mauRow ? parseInt(mauRow.count) : 0;
-
-    const totalRow = await queryOne("SELECT COUNT(*) as count FROM sync_logs WHERE project_id = ?", [projectId]);
-    const totalRequests = totalRow ? parseInt(totalRow.count) : 0;
-
-    const bandwidthGb = ((totalRequests * 3.42) / 1024);
-    
-    let r2EgressSaved = "0 GB";
-    if (bandwidthGb >= 1024) {
-      r2EgressSaved = `${(bandwidthGb / 1024).toFixed(2)} TB`;
-    } else {
-      r2EgressSaved = `${bandwidthGb.toFixed(1)} GB`;
-    }
-
-    res.json({
-      totalRequests: totalRequests.toLocaleString(),
-      mauCount,
-      bandwidthCount: Math.round(bandwidthGb),
-      r2EgressSaved,
-      cacheHitRate: totalRequests > 0 ? "98.64%" : "100.00%",
-      latencies: {
-        p50: "12 ms",
-        p90: "24 ms",
-        p99: "48 ms"
-      }
-    });
-  } catch (err) {
-    res.status(500).send("Internal Server Error");
-  }
+  const projectId = await getValidatedProjectId(req);
+  const since = new Date(Date.now() - 30 * DAY_MS).toISOString();
+  const [devices, total, recent] = await Promise.all([
+    // expo-updates sends a stable per-install id; older clients fall back to IP.
+    queryOne("SELECT COUNT(DISTINCT COALESCE(client_id, ip)) as count FROM sync_logs WHERE project_id = ? AND created_at >= ?", [projectId, since]),
+    queryOne("SELECT SUM(count) as count FROM sync_daily WHERE project_id = ?", [projectId]),
+    queryAll("SELECT status, SUM(count) as count FROM sync_daily WHERE project_id = ? AND day >= ? GROUP BY status", [projectId, since.slice(0, 10)]),
+  ]);
+  const byStatus = (status: string) => Number(recent.find((row) => row.status === status)?.count || 0);
+  res.json({
+    mauCount: Number(devices?.count || 0),
+    totalChecks: Number(total?.count || 0),
+    servedChecks30d: byStatus("Success"),
+    bypassedChecks30d: byStatus("Bypassed"),
+  });
 });
 
 // Expo Updates endpoints
-// Expo Updates endpoints
-// Trigger CI/CD rebuild - fresh run
 const handleGetUpdates = async (req: express.Request, res: express.Response) => {
   const projectId = req.params.projectId || (req.headers["x-project-id"] as string) || (req.query.projectId as string) || "default-project";
   const platform = req.headers["expo-platform"] as string;
@@ -2301,6 +2427,8 @@ const handleGetUpdates = async (req: express.Request, res: express.Response) => 
   }
 
   const ip = req.ip || req.socket.remoteAddress || "127.0.0.1";
+  // Stable per install, so a phone keeps its rollout bucket when its IP changes.
+  const clientId = String(req.headers["eas-client-id"] || "").slice(0, 64) || null;
   const fatalError = req.headers["expo-fatal-error"] as string;
   const currentUpdateId = req.headers["expo-current-update-id"] as string;
   const embeddedUpdateId = req.headers["expo-embedded-update-id"] as string;
@@ -2339,7 +2467,7 @@ const handleGetUpdates = async (req: express.Request, res: express.Response) => 
       // Runtime constraint check removed to support multiple runtimes per channel
       // Check progressive rollout
       else if (channelConfig.rollout < 100) {
-        const clientHash = crypto.createHash("md5").update(ip).digest("hex");
+        const clientHash = crypto.createHash("md5").update(clientId || ip).digest("hex");
         const clientBucket = parseInt(clientHash.substring(0, 8), 16) % 100;
         if (clientBucket >= channelConfig.rollout) {
           status = `Bypassed (Rollout Blocked: bucket ${clientBucket} >= ${channelConfig.rollout}%)`;
@@ -2383,10 +2511,7 @@ const handleGetUpdates = async (req: express.Request, res: express.Response) => 
 
     // Log the sync request (even if bypassed or failed)
     updateId = row ? row.id : null;
-    await runCommand(
-      "INSERT INTO sync_logs (id, project_id, created_at, runtime_version, channel, platform, ip, status, update_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      [crypto.randomUUID(), projectId, new Date().toISOString(), runtimeVersion, channel, platform, ip, status, updateId]
-    );
+    await recordSync({ projectId, runtimeVersion, channel, platform, ip, clientId, status, updateId });
 
     if (status !== "Success" || !row) {
       res.status(404).send(status || "No update available");
@@ -2496,46 +2621,61 @@ async function pruneOldReleases(projectId: string, keepLimit = 10): Promise<void
       console.log(`[GC] Deleted ${idsToDelete.length} stale update database records for project ${projectId}`);
     }
 
-    // 3. Run Filesystem Garbage Collection (GC)
-    const referencedHashes = await queryAll("SELECT DISTINCT bundle_hash FROM updates");
-    const activeHashes = new Set(referencedHashes.map(r => r.bundle_hash));
-
-    // Crucial: also retain all referenced static assets from updates metadata
-    const allUpdates = await queryAll("SELECT metadata FROM updates");
-    for (const row of allUpdates) {
-      if (row.metadata) {
-        try {
-          const meta = typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata;
-          if (Array.isArray(meta.assets)) {
-            for (const a of meta.assets) {
-              if (a && a.hash) activeHashes.add(a.hash);
-            }
-          }
-        } catch {}
-      }
-    }
-
-    if (fs.existsSync(UPLOADS_DIR)) {
-      const files = fs.readdirSync(UPLOADS_DIR);
-      let deletedFilesCount = 0;
-      for (const file of files) {
-        // If filename is not in updates DB, delete it
-        if (!activeHashes.has(file)) {
-          const filePath = path.join(UPLOADS_DIR, file);
-          try {
-            fs.unlinkSync(filePath);
-            deletedFilesCount++;
-          } catch (e: any) {
-            console.error(`[GC] Failed to delete orphaned file ${file}:`, e.message);
-          }
-        }
-      }
-      if (deletedFilesCount > 0) {
-        console.log(`[GC] Cleaned up ${deletedFilesCount} orphaned bundle files from filesystem`);
-      }
-    }
   } catch (err: any) {
-    console.error("[GC] Error running cleanup:", err.message);
+    console.error("[GC] Error pruning releases:", err.message);
+  }
+}
+
+// Files are shared by every project, and an upload has no release pointing at it
+// until its publish finishes. Only delete files that are both unreferenced and
+// old, so one customer's publish can never remove another's in-flight upload.
+const ORPHAN_FILE_AGE_MS = DAY_MS;
+
+async function removeOrphanedFiles(): Promise<void> {
+  // On SQLite only because Postgres is down: SQLite does not know every release.
+  if (isPostgres && !usePostgres) return;
+  try {
+    const cutoff = Date.now() - ORPHAN_FILE_AGE_MS;
+    const candidates = fs.readdirSync(UPLOADS_DIR).filter((file) => {
+      const stat = fs.statSync(path.join(UPLOADS_DIR, file), { throwIfNoEntry: false });
+      return Boolean(stat?.isFile()) && stat!.mtimeMs < cutoff;
+    });
+    if (candidates.length === 0) return;
+
+    const updates = await queryAll("SELECT bundle_hash, metadata FROM updates");
+    // A server that once ran on SQLite may have releases there that still need their files.
+    if (usePostgres && fs.statSync(SQLITE_PATH, { throwIfNoEntry: false })?.size) {
+      const local = new Database(SQLITE_PATH, { readonly: true });
+      try {
+        updates.push(...(local.prepare("SELECT bundle_hash, metadata FROM updates").all() as any[]));
+      } finally {
+        local.close();
+      }
+    }
+    // An empty table next to a full disk means the wrong database, not garbage.
+    if (updates.length === 0) {
+      console.warn(`[GC] No releases in the database; keeping ${candidates.length} old files`);
+      return;
+    }
+    const referenced = new Set<string>();
+    for (const row of updates) {
+      referenced.add(row.bundle_hash);
+      const assets = parseMetadata(row.metadata).assets;
+      if (Array.isArray(assets)) for (const a of assets) if (a?.hash) referenced.add(String(a.hash).toLowerCase());
+    }
+
+    let removed = 0;
+    for (const file of candidates) {
+      const filePath = path.join(UPLOADS_DIR, file);
+      // Re-check the age: the file may have been uploaded again meanwhile.
+      const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+      if (referenced.has(file) || !stat || stat.mtimeMs >= cutoff) continue;
+      fs.rmSync(filePath, { force: true });
+      removed++;
+    }
+    if (removed > 0) console.log(`[GC] Removed ${removed} orphaned files`);
+  } catch (err: any) {
+    console.error("[GC] Error removing orphaned files:", err.message);
   }
 }
 
@@ -2545,7 +2685,7 @@ app.get("/api/updates", (req, res) => {
     res.status(429).send("Too many requests");
     return;
   }
-  handleGetUpdates(req, res);
+  return handleGetUpdates(req, res);
 });
 app.get("/api/projects/:projectId/updates", (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || "127.0.0.1";
@@ -2553,19 +2693,16 @@ app.get("/api/projects/:projectId/updates", (req, res) => {
     res.status(429).send("Too many requests");
     return;
   }
-  handleGetUpdates(req, res);
+  return handleGetUpdates(req, res);
 });
 
 const handlePostUpdates = async (req: express.Request, res: express.Response) => {
   try {
-    const userId = (req as any).user?.id as string;
-    const auth = (req as any).auth || { type: "session" };
-
-    // Publishing is rate limited per account.
-    if (!checkRateLimit(`publish:${userId}`, 30, 60 * 1000)) {
-      res.status(429).send("Too many publish attempts. Please try again later.");
-      return;
-    }
+    const userId = (req as any).user.id as string;
+    const auth = (req as any).auth;
+    const project = (req as any).project;
+    const projectId = project.id as string;
+    const isOwner = project.user_id === userId;
 
     const file = req.file;
     const { payload: payloadString, signature, platform } = req.body;
@@ -2615,42 +2752,11 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
       return;
     }
 
-    // ── Resolve and authorise the project (no default-project bypass) ──────
-    const requestedProjectId =
-      req.params.projectId || (req.headers["x-project-id"] as string) || (req.query.projectId as string) || null;
-
-    const projectId = requestedProjectId || (await getValidatedProjectId(req));
-    const project = await queryOne("SELECT * FROM projects WHERE id = ?", [projectId]);
-    if (!project) {
-      res.status(404).send("Project not found");
-      return;
-    }
-
-    const isOwner = project.user_id === userId;
-    if (!isOwner) {
-      const user = await queryOne("SELECT email FROM users WHERE id = ?", [userId]);
-      const member = await queryOne(
-        "SELECT id FROM team_members WHERE project_id = ? AND email = ? AND status = 'accepted' AND role IN ('developer', 'owner')",
-        [projectId, user?.email || ""]
-      );
-      if (!member) {
-        res.status(403).send("Forbidden: you do not have permission to push updates to this project");
-        return;
-      }
-    }
-
     // ── The uploaded file must match the signed payload ────────────────────
     const bundleHash = payload.bundleHash.toLowerCase();
-    const actualHash = await new Promise<string>((resolve, reject) => {
-      const hash = crypto.createHash("sha256");
-      const stream = fs.createReadStream(file.path);
-      stream.on("data", (chunk) => hash.update(chunk));
-      stream.on("end", () => resolve(hash.digest("hex")));
-      stream.on("error", reject);
-    });
+    const actualHash = await hashFile(file.path);
 
     if (actualHash !== bundleHash) {
-      fs.unlinkSync(file.path);
       res.status(400).send("Bundle hash mismatch: file content does not match the signed payload");
       return;
     }
@@ -2668,7 +2774,6 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
         payload.publicKey.length <= 4096;
 
       if (!canRegisterKey) {
-        fs.unlinkSync(file.path);
         res.status(400).send("Project has no signing public key. Add one in project settings before publishing.");
         return;
       }
@@ -2680,7 +2785,6 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
 
     const isValid = await verifyPayload(payloadString, signature, verifyPublicKey);
     if (!isValid) {
-      fs.unlinkSync(file.path);
       console.warn("[OTA] Upload rejected: invalid ECDSA signature");
       res.status(401).send("Invalid signature — ECDSA verification failed");
       return;
@@ -2693,21 +2797,27 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
     // Only keep well-formed asset hashes in metadata; they become client URLs.
     if (Array.isArray(payload.assets)) {
       payload.assets = payload.assets.filter(
-        (a) => a && typeof a.hash === "string" && /^[a-f0-9]{64}$/i.test(a.hash)
+        (a) => a && typeof a.hash === "string" && SHA256_HEX.test(a.hash)
       );
     }
 
-    const bundleDestPath = path.join(UPLOADS_DIR, bundleHash);
-
-    if (!fs.existsSync(bundleDestPath)) {
-      fs.renameSync(file.path, bundleDestPath);
-    } else {
-      fs.unlinkSync(file.path);
+    // Every asset must already be stored; otherwise devices would download a
+    // manifest that points at missing files.
+    const assets = Array.isArray(payload.assets) ? payload.assets : [];
+    const missing = assets.filter((a) => bundleSize(a.hash.toLowerCase()) === null);
+    if (missing.length > 0) {
+      res.status(409).send(`${missing.length} asset file(s) were not uploaded. Run the push again.`);
+      return;
     }
+    const touched = new Date();
+    for (const a of assets) fs.utimesSync(path.join(UPLOADS_DIR, a.hash.toLowerCase()), touched, touched);
+
+    storeUpload(file.path, bundleHash);
 
     // ── Insert updates across all runtimes in the Matrix ──────────────────────
     const createdAt = new Date().toISOString();
     const createdUpdateIds: string[] = [];
+    let channelPinned = false;
 
     const metadataObj = {
       deployedBy: "CLI",
@@ -2738,7 +2848,7 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
       );
 
       // ── Auto-create or update channel ──────────────────────────────────────
-      const existingChannel = await queryOne("SELECT id FROM channels WHERE id = ? AND project_id = ?", [payload.channel, projectId]);
+      const existingChannel = await queryOne("SELECT id, pinned FROM channels WHERE id = ? AND project_id = ?", [payload.channel, projectId]);
       if (!existingChannel) {
         const envLabel =
           payload.channel === "production" ? "Production" :
@@ -2759,6 +2869,9 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
           ]
         );
         console.log(`[OTA] Auto-created channel "${payload.channel}" in project "${projectId}" → runtime ${rt}`);
+      } else if (existingChannel.pinned === 1) {
+        // The channel is pinned: keep serving the pinned release.
+        channelPinned = true;
       } else {
         await runCommand(
           "UPDATE channels SET active_release_id = ?, runtime = ? WHERE id = ? AND project_id = ?",
@@ -2795,105 +2908,41 @@ const handlePostUpdates = async (req: express.Request, res: express.Response) =>
       runtimeVersions: runtimes,
       platform:        updatePlatform,
       bundleHash,
-      createdAt
+      createdAt,
+      channelPinned
     });
   } catch (error) {
     console.error("[OTA] Upload error:", error);
     res.status(500).send("Internal Server Error");
+  } finally {
+    if (req.file) removeTempUploads([req.file]);
   }
 };
 
-app.post("/api/updates", authenticateSession, upload.single("bundle"), handlePostUpdates);
-app.post("/api/projects/:projectId/updates", authenticateSession, upload.single("bundle"), handlePostUpdates);
+app.post("/api/updates", authenticateSession, guardUpload("publish", 30), requirePublishAccess, upload.single("bundle"), handlePostUpdates);
+app.post("/api/projects/:projectId/updates", authenticateSession, guardUpload("publish", 30), requirePublishAccess, upload.single("bundle"), handlePostUpdates);
 
 // ── Asset Upload Endpoint ───────────────────────────────────────────────────
-app.post("/api/assets/upload", authenticateSession, upload.array("assets"), async (req, res) => {
+app.post("/api/assets/upload", authenticateSession, guardUpload("asset-upload", 20), upload.array("assets"), async (req, res) => {
+  const files = (req.files as Express.Multer.File[]) || [];
   try {
-    const userId = (req as any).user.id;
-    if (!checkRateLimit(`asset-upload:${userId}`, 20, 60 * 1000)) {
-      res.status(429).send("Too many asset uploads. Please try again later.");
-      return;
-    }
-
-    const files = req.files as Express.Multer.File[];
-    if (!files || files.length === 0) {
+    if (files.length === 0) {
       res.status(400).send("No asset files provided");
       return;
     }
 
-    const uploadedHashes: string[] = [];
+    const hashes: string[] = [];
     for (const f of files) {
-      const buf = fs.readFileSync(f.path);
-      const hash = crypto.createHash("sha256").update(buf).digest("hex");
-      const targetPath = path.join(UPLOADS_DIR, hash);
-      if (!fs.existsSync(targetPath)) {
-        fs.renameSync(f.path, targetPath);
-      } else {
-        fs.unlinkSync(f.path);
-      }
-      uploadedHashes.push(hash);
+      const hash = await hashFile(f.path);
+      storeUpload(f.path, hash);
+      hashes.push(hash);
     }
-
-    res.json({ uploaded: uploadedHashes.length, hashes: uploadedHashes });
-  } catch (e: any) {
-    res.status(500).send(e.message || "Failed to upload assets");
-  }
-});
-
-// ── Smart Delta / Diff Updates Engine ───────────────────────────────────────
-app.get("/api/updates/delta", async (req, res) => {
-  const baseHash   = req.query.baseHash as string;
-  const targetHash = req.query.targetHash as string;
-
-  if (!baseHash || !targetHash || !/^[a-fA-F0-9]+$/.test(baseHash) || !/^[a-fA-F0-9]+$/.test(targetHash)) {
-    res.status(400).send("Invalid baseHash or targetHash");
-    return;
-  }
-
-  const basePath   = path.join(UPLOADS_DIR, baseHash);
-  const targetPath = path.join(UPLOADS_DIR, targetHash);
-
-  if (!fs.existsSync(basePath) || !fs.existsSync(targetPath)) {
-    res.status(404).send("Base or target bundle not found on server");
-    return;
-  }
-
-  try {
-    const baseBuf   = fs.readFileSync(basePath);
-    const targetBuf = fs.readFileSync(targetPath);
-
-    // If identical, return 304 Not Modified
-    if (baseHash === targetHash) {
-      res.status(304).end();
-      return;
-    }
-
-    // Fast delta generator (Length-prefixed copy/insert instruction patch)
-    // Format: [4 bytes header "EOTA"][4 bytes base length][4 bytes target length][diff stream]
-    const header = Buffer.alloc(12);
-    header.write("EOTA", 0, 4, "ascii");
-    header.writeUInt32LE(baseBuf.length, 4);
-    header.writeUInt32LE(targetBuf.length, 8);
-
-    // Compute byte-level XOR delta stream for common blocks
-    const minLen = Math.min(baseBuf.length, targetBuf.length);
-    const diffStream = Buffer.alloc(targetBuf.length);
-    targetBuf.copy(diffStream);
-
-    for (let i = 0; i < minLen; i++) {
-      diffStream[i] = targetBuf[i] ^ baseBuf[i];
-    }
-
-    const deltaBuffer = Buffer.concat([header, diffStream]);
-
-    res.setHeader("Content-Type", "application/octet-stream");
-    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-    res.setHeader("X-Delta-Base", baseHash);
-    res.setHeader("X-Delta-Target", targetHash);
-    res.send(deltaBuffer);
-  } catch (err: any) {
-    console.error("[Delta] Error computing diff:", err);
-    res.status(500).send("Failed to compute delta");
+    res.json({ uploaded: hashes.length, hashes });
+  } catch (err) {
+    console.error("[OTA] Asset upload error:", err);
+    res.status(500).send("Failed to upload assets");
+  } finally {
+    removeTempUploads(files);
   }
 });
 
@@ -2905,22 +2954,12 @@ app.get("/api/assets/:hash", (req, res) => {
     return;
   }
 
-  const safeFile = path.resolve(UPLOADS_DIR, path.basename(rawHash));
-  if (!safeFile.startsWith(path.resolve(UPLOADS_DIR))) {
-    res.status(403).send("Forbidden");
+  // Stored files are named by their SHA-256; clients may append an extension.
+  // Resolving only that hash means no other name can reach the filesystem.
+  const hash = rawHash.split(".")[0].toLowerCase();
+  if (!SHA256_HEX.test(hash)) {
+    res.status(404).send("Asset not found");
     return;
-  }
-
-  // Check if file exists by exact name, or try stripped extension (bundles stored as raw hash)
-  let targetPath = safeFile;
-  if (!fs.existsSync(targetPath)) {
-    const withoutExt = path.join(UPLOADS_DIR, path.parse(rawHash).name);
-    if (fs.existsSync(withoutExt)) {
-      targetPath = withoutExt;
-    } else {
-      res.status(404).send("Asset not found");
-      return;
-    }
   }
 
   const ext = path.extname(rawHash).toLowerCase();
@@ -2944,10 +2983,57 @@ app.get("/api/assets/:hash", (req, res) => {
   }
   res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
   res.setHeader("ETag", `"${rawHash}"`);
-  fs.createReadStream(targetPath).pipe(res);
+  const stream = fs.createReadStream(path.join(UPLOADS_DIR, hash));
+  stream.on("error", (err: NodeJS.ErrnoException) => {
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    for (const name of ["Cache-Control", "ETag", "Content-Type"]) res.removeHeader(name);
+    if (err.code !== "ENOENT") console.error("[Assets] Read failed:", err.message);
+    res.status(err.code === "ENOENT" ? 404 : 500).send("Asset not found");
+  });
+  stream.pipe(res);
 });
 
+app.get("/health", async (_req, res) => {
+  await queryOne("SELECT 1 as ok");
+  res.json({ ok: true, database: usePostgres ? "postgres" : "sqlite" });
+});
+
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (err instanceof multer.MulterError) {
+    res.status(err.code === "LIMIT_FILE_SIZE" ? 413 : 400).send(err.message);
+    return;
+  }
+  const status = Number(err?.status) >= 400 && Number(err?.status) < 500 ? Number(err.status) : 500;
+  if (status === 500) console.error("[Server] Unhandled route error:", err);
+  res.status(status).send(status === 500 ? "Internal Server Error" : "Bad request");
+});
+
+async function runMaintenance() {
+  await pruneSyncLogs();
+  await removeOrphanedFiles();
+}
+runMaintenance();
+setInterval(runMaintenance, 6 * 60 * 60 * 1000);
+
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const httpServer = app.listen(PORT, () => {
   console.log(`EdgeOTA server-node listening on port ${PORT}`);
+});
+
+// In Docker, Node ignores SIGTERM unless it is handled, and is then killed
+// after 10 seconds, possibly halfway through a database write.
+process.on("SIGTERM", () => {
+  const exit = () => {
+    sqliteDb?.close();
+    process.exit(0);
+  };
+  httpServer.close(exit);
+  setTimeout(exit, 8000).unref();
 });

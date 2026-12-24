@@ -17,7 +17,13 @@
   "bugs": {
     "url": "https://github.com/renbostudios/edge-ota/issues"
   },
-  "keywords": ["expo", "ota", "updates", "react-native", "edge"],
+  "keywords": [
+    "expo",
+    "ota",
+    "updates",
+    "react-native",
+    "edge"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -37,9 +43,8 @@
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run build"
   },
-  "dependencies": {},
   "devDependencies": {
-    "typescript": "^5.4.5",
-    "@types/node": "^20.12.12"
+    "@types/node": "^20.19.43",
+    "typescript": "^5.9.3"
   }
 }
